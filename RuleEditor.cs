@@ -25,19 +25,23 @@ internal static class Ui
 
 internal sealed class RuleEditor : UserControl
 {
-    internal static readonly string[] OperatorNames = ["Contém", "É igual a", "Começa com", "Termina com", "Qualquer mensagem", "Regex"];
+    internal static readonly string[] OperatorNames = ["Contém", "É igual a", "Começa com", "Termina com", "Qualquer mensagem", "Regex", "Opção disponível"];
+    private static readonly string[] ActionNames = ["Enviar texto", "Quick reply", "Selecionar item do menu", "Abrir WhatsApp Flow", "Usar controle do formulário", "Preencher campo do formulário"];
     private readonly string directory;
     private readonly ComboBox flowPicker = Picker("Fluxo selecionado");
     private readonly ComboBox stagePicker = Picker("Entrada selecionada");
     private readonly ComboBox branchPicker = Picker("Condição selecionada");
     private readonly ComboBox nextPicker = Picker("Próxima entrada");
     private readonly ComboBox op = Picker("Tipo de condição");
+    private readonly ComboBox action = Picker("Ação da saída");
     private readonly CheckBox normalize = new() { Text = "Normalizar entrada", AutoSize = true, Margin = new Padding(3, 9, 3, 6) };
     private readonly Label openingStatus = new() { AutoSize = true, ForeColor = Ui.Muted, Margin = new Padding(4, 10, 12, 4) };
     private readonly FlowCanvas canvas = new() { Dock = DockStyle.Fill };
     private readonly TextBox name = Field("Nome da entrada", RuleEngine.MaxName);
     private readonly TextBox branchName = Field("Nome da condição", RuleEngine.MaxName);
     private readonly TextBox match = Field("Texto ou padrão da condição", RuleEngine.MaxMatch);
+    private readonly TextBox fieldValue = Field("Valor do campo do formulário", RuleEngine.MaxReply);
+    private readonly Label replyLabel = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
     private readonly TextBox reply = new()
     {
         Dock = DockStyle.Fill, MaxLength = RuleEngine.MaxReply, Multiline = true,
@@ -66,12 +70,13 @@ internal sealed class RuleEditor : UserControl
         BackColor = Color.White;
         ForeColor = Ui.Ink;
         op.Items.AddRange(OperatorNames);
+        action.Items.AddRange(ActionNames);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6, Margin = Padding.Empty };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 235));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 290));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 25));
         layout.Controls.Add(BuildFlowBar(), 0, 0);
         var settings = Row(ActionButton("Mensagem inicial…", EditOpeningMessage), openingStatus, normalize);
@@ -97,9 +102,11 @@ internal sealed class RuleEditor : UserControl
         branchPicker.SelectionChangeCommitted += (_, _) => SelectBranch(branchPicker.SelectedIndex);
         nextPicker.SelectionChangeCommitted += (_, _) => UpdateBranch();
         op.SelectionChangeCommitted += (_, _) => UpdateBranch();
+        action.SelectionChangeCommitted += (_, _) => UpdateBranch();
         branchName.TextChanged += (_, _) => UpdateBranch();
         match.TextChanged += (_, _) => UpdateBranch();
         reply.TextChanged += (_, _) => UpdateBranch();
+        fieldValue.TextChanged += (_, _) => UpdateBranch();
         name.TextChanged += (_, _) =>
         {
             if (updating) return;
@@ -214,12 +221,13 @@ internal sealed class RuleEditor : UserControl
 
     private Control BuildInspector()
     {
-        var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 6, Padding = new Padding(8, 4, 8, 1), Margin = Padding.Empty };
+        var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 8, Padding = new Padding(8, 4, 8, 1), Margin = Padding.Empty };
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 77));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        foreach (var height in new[] { 30, 40, 29, 31 }) fields.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+        foreach (var height in new[] { 30, 40, 29, 31, 30 }) fields.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
         fields.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
         fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
         void RowField(int row, string caption, Control value, Control? side = null)
         {
@@ -238,8 +246,12 @@ internal sealed class RuleEditor : UserControl
         RowField(1, "Saídas", branchPicker, Row(ActionButton("+ Saída", AddBranch), up, down, deleteBranch));
         RowField(2, "Título", branchName, op);
         RowField(3, "Condição", match);
-        RowField(4, "Resposta", reply);
-        RowField(5, "Próxima", nextPicker, Row(newTarget));
+        RowField(4, "Ação", action);
+        fields.Controls.Add(replyLabel, 0, 5);
+        fields.Controls.Add(reply, 1, 5);
+        fields.SetColumnSpan(reply, 2);
+        RowField(6, "Valor", fieldValue);
+        RowField(7, "Próxima", nextPicker, Row(newTarget));
         return fields;
     }
 
@@ -281,13 +293,14 @@ internal sealed class RuleEditor : UserControl
         branchPicker.SelectedIndex = branchIndex;
         branchName.Text = rule?.Name ?? "";
         op.SelectedIndex = rule is null ? -1 : (int)rule.Operator;
+        action.SelectedIndex = rule is null ? -1 : (int)rule.Action;
         match.Text = rule?.Match ?? "";
         reply.Text = rule?.Reply ?? "";
+        fieldValue.Text = rule?.Value ?? "";
         RefreshStagePickers();
         updating = false;
-        branchName.Enabled = op.Enabled = reply.Enabled = nextPicker.Enabled = newTarget.Enabled = deleteBranch.Enabled = rule is not null;
-        match.Enabled = rule is not null && rule.Operator != RuleOperator.Any;
-        match.PlaceholderText = rule?.Operator == RuleOperator.Regex ? @"Ex. /^pedido\s+\d+$/i" : "Texto procurado";
+        branchName.Enabled = op.Enabled = action.Enabled = reply.Enabled = nextPicker.Enabled = newTarget.Enabled = deleteBranch.Enabled = rule is not null;
+        UpdateRuleFields(rule);
         up.Enabled = branchIndex > 0;
         down.Enabled = branchIndex >= 0 && branchIndex < branches.Count - 1;
         Present();
@@ -297,17 +310,31 @@ internal sealed class RuleEditor : UserControl
 
     private void UpdateBranch()
     {
-        if (updating || branchIndex < 0 || op.SelectedIndex < 0) return;
+        if (updating || branchIndex < 0 || op.SelectedIndex < 0 || action.SelectedIndex < 0) return;
         var operation = (RuleOperator)op.SelectedIndex;
-        var item = new ReplyRule(branchName.Text, operation, match.Text, reply.Text, (nextPicker.SelectedItem as Target)?.Id);
+        var item = new ReplyRule(branchName.Text, operation, match.Text, reply.Text, (nextPicker.SelectedItem as Target)?.Id,
+            (ReplyAction)action.SelectedIndex, fieldValue.Text);
         Active.Branches[branchIndex] = item;
         branchPicker.Items[branchIndex] = BranchLabel(item);
-        match.Enabled = operation != RuleOperator.Any;
-        match.PlaceholderText = operation == RuleOperator.Regex ? @"Ex. /^pedido\s+\d+$/i" : "Texto procurado";
+        UpdateRuleFields(item);
         MarkDirty();
         if (operation == RuleOperator.Regex && !string.IsNullOrWhiteSpace(item.Match) && !RuleEngine.IsValidRegex(item.Match))
             note.Text = "Regex inválida. Confira o padrão e as flags.";
         Present();
+    }
+
+    private void UpdateRuleFields(ReplyRule? rule)
+    {
+        match.Enabled = rule is not null && rule.Operator != RuleOperator.Any;
+        match.PlaceholderText = rule?.Operator switch
+        {
+            RuleOperator.Regex => @"Ex. /^pedido\s+\d+$/i",
+            RuleOperator.HasOption => "Rótulo da opção exibida",
+            _ => "Texto procurado",
+        };
+        replyLabel.Text = rule?.Action is null or ReplyAction.Text ? "Resposta" : "Rótulo";
+        fieldValue.Enabled = rule?.Action == ReplyAction.FlowField;
+        fieldValue.PlaceholderText = fieldValue.Enabled ? "Valor que será preenchido" : "Usado ao preencher um campo";
     }
 
     private void AddBranch()

@@ -8,9 +8,12 @@ using Jint.Runtime;
 
 namespace WhatsBrowser;
 
-public enum RuleOperator { Contains, Equals, StartsWith, EndsWith, Any, Regex }
+public enum RuleOperator { Contains, Equals, StartsWith, EndsWith, Any, Regex, HasOption }
+public enum ReplyAction { Text, QuickReply, MenuItem, OpenFlow, FlowButton, FlowField }
 
-public sealed record ReplyRule(string Name, RuleOperator Operator, string Match, string Reply, Guid? NextStageId = null);
+public sealed record InteractiveOption(string Id, string Kind, string Label);
+public sealed record ReplyRule(string Name, RuleOperator Operator, string Match, string Reply, Guid? NextStageId = null,
+    ReplyAction Action = ReplyAction.Text, string Value = "");
 
 public sealed record FlowStage(Guid Id, string Name, int X, int Y, List<ReplyRule> Branches)
 {
@@ -51,10 +54,10 @@ public sealed class FlowRun
         Current = stages[flow.StartStageId];
     }
 
-    public FlowStep Evaluate(string message)
+    public FlowStep Evaluate(string message, IReadOnlyList<InteractiveOption>? options = null)
     {
         var input = flow.NormalizeInput ? RuleEngine.Preprocess(message) : message;
-        var branch = RuleEngine.FindMatch(Current.Branches, input, flow.NormalizeInput);
+        var branch = RuleEngine.FindMatch(Current.Branches, input, flow.NormalizeInput, options);
         var next = branch is null ? Current : stages[branch.NextStageId ?? flow.StartStageId];
         return new FlowStep(Current, branch, next, input);
     }
@@ -74,15 +77,22 @@ public static class RuleEngine
     private static readonly ThreadLocal<Engine> RegexEngine = new(() => new Engine(options =>
         options.Constraints.RegexTimeout = TimeSpan.FromMilliseconds(50)));
 
-    public static ReplyRule? FindMatch(IEnumerable<ReplyRule> rules, string message, bool preprocessTerms = false)
+    public static ReplyRule? FindMatch(IEnumerable<ReplyRule> rules, string message, bool preprocessTerms = false,
+        IReadOnlyList<InteractiveOption>? options = null)
     {
         var text = Fold(message);
         foreach (var rule in rules)
         {
-            if (rule.NextStageId is null && string.IsNullOrWhiteSpace(rule.Reply))
+            if (!CanRunAction(rule))
                 continue;
             if (rule.Operator == RuleOperator.Any)
                 return rule;
+            if (rule.Operator == RuleOperator.HasOption)
+            {
+                if (!string.IsNullOrWhiteSpace(rule.Match) && options?.Any(item => SameLabel(item.Label, rule.Match)) == true)
+                    return rule;
+                continue;
+            }
             if (rule.Operator == RuleOperator.Regex)
             {
                 if (MatchesRegex(message, rule.Match)) return rule;
@@ -108,9 +118,25 @@ public static class RuleEngine
     }
 
     public static bool IsComplete(ReplyRule rule) =>
-        (rule.NextStageId is not null || !string.IsNullOrWhiteSpace(rule.Reply)) &&
+        CanRunAction(rule) &&
         (rule.Operator == RuleOperator.Any ||
          (!string.IsNullOrWhiteSpace(rule.Match) && (rule.Operator != RuleOperator.Regex || IsValidRegex(rule.Match))));
+
+    private static bool CanRunAction(ReplyRule rule) => !string.IsNullOrWhiteSpace(rule.Reply) ||
+        (rule.Action == ReplyAction.Text && rule.NextStageId is not null);
+
+    internal static bool SameLabel(string left, string right) => Fold(left) == Fold(right);
+
+    internal static string OutputLabel(ReplyRule rule) => rule.Action switch
+    {
+        ReplyAction.Text => rule.Reply,
+        ReplyAction.QuickReply => $"Quick reply · {rule.Reply}",
+        ReplyAction.MenuItem => $"Menu · {rule.Reply}",
+        ReplyAction.OpenFlow => $"Abrir formulário · {rule.Reply}",
+        ReplyAction.FlowButton => $"Usar controle · {rule.Reply}",
+        ReplyAction.FlowField => $"Preencher · {rule.Reply}",
+        _ => rule.Reply,
+    };
 
     public static bool IsValidRegex(string pattern) => TryRegex("", pattern, out _);
 
@@ -199,9 +225,9 @@ public static class FlowFormat
             throw new InvalidDataException("O fluxo excede os limites ou falta a entrada inicial.");
         foreach (var rule in flow.Stages.SelectMany(stage => stage.Branches))
         {
-            if (rule is null || rule.Name is null || rule.Match is null || rule.Reply is null ||
-                !Enum.IsDefined(rule.Operator) || rule.Name.Length > RuleEngine.MaxName ||
-                rule.Match.Length > RuleEngine.MaxMatch || rule.Reply.Length > RuleEngine.MaxReply ||
+            if (rule is null || rule.Name is null || rule.Match is null || rule.Reply is null || rule.Value is null ||
+                !Enum.IsDefined(rule.Operator) || !Enum.IsDefined(rule.Action) || rule.Name.Length > RuleEngine.MaxName ||
+                rule.Match.Length > RuleEngine.MaxMatch || rule.Reply.Length > RuleEngine.MaxReply || rule.Value.Length > RuleEngine.MaxReply ||
                 (rule.NextStageId is { } target && !ids.Contains(target)))
                 throw new InvalidDataException("O fluxo contém uma condição ou ligação inválida.");
         }

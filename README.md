@@ -4,14 +4,16 @@ Aplicativo WinForms com o site real `web.whatsapp.com` incorporado no Microsoft 
 
 ## Abrir o aplicativo
 
-Abra `dist\WhatsBrowser.exe`. Mantenha na mesma pasta os arquivos publicados junto com o executável. Esta compilação é para Windows x64 com .NET Desktop Runtime 8 e Microsoft Edge WebView2 Runtime.
+Baixe a versão atual em [Releases](https://github.com/gasharaujo/WhatsBrowser/releases/latest). Use **WhatsBrowser-win-x64.exe** para abrir direto ou **WhatsBrowser-Setup-win-x64.msi** para instalar e criar um atalho no menu Iniciar. Os arquivos são para Windows x64 e incluem o .NET. O computador precisa do Microsoft Edge WebView2 Runtime.
 
-Para compilar novamente com o SDK .NET 8:
+Para compilar a partir do código com o SDK .NET 10:
 
 ```powershell
 dotnet restore WhatsBrowser.csproj --packages .packages
 dotnet publish WhatsBrowser.csproj -c Release --no-restore -o dist
 ```
+
+Para reproduzir o executável autônomo e o instalador, instale o WiX 6.0.2 com `dotnet tool install --global wix --version 6.0.2` e execute `./installer/build-release.ps1`. Os dois arquivos ficam em `dist/release`.
 
 ## Usar com uma conversa real
 
@@ -51,6 +53,14 @@ entrada.normalize("NFD")
 ### Respostas prontas
 
 Na aba **Respostas prontas**, **Salvar resposta** sempre cria uma entrada. Para editar, selecione o título, altere os campos e clique em **Atualizar**. Com uma conversa aberta, clique em **Enviar** para enviar a mensagem. A barra inferior informa se a mensagem apareceu na conversa ou se a confirmação está pendente. Um rascunho diferente é preservado.
+
+### Menus, quick replies e WhatsApp Flows
+
+Na aba **Interações**, clique em **Ler conversa**. Selecione uma resposta rápida, abra um menu para escolher um item ou abra um formulário do WhatsApp Flow. A lista acompanha os controles de cada tela. Para preencher um campo, selecione-o, digite o valor e clique em **Preencher**.
+
+No canvas, escolha uma **Ação** para cada saída. Use **Quick reply**, **Selecionar item do menu**, **Abrir WhatsApp Flow**, **Usar controle do formulário** ou **Preencher campo do formulário**. Informe o rótulo exibido pelo WhatsApp e o valor nos passos de preenchimento. A condição **Opção disponível** permite avaliar o rótulo. Quando o fluxo do canvas abre um formulário, use a próxima entrada para reagir à tela exibida. Para automatizar um menu, deixe um único botão de menu na mensagem.
+
+As ações dependem dos controles exibidos pelo WhatsApp Web. Quando um formulário abre em um quadro isolado, complete-o diretamente no painel do WhatsApp Web.
 
 ### Print da conversa
 

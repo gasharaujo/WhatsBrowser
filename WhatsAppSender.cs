@@ -126,6 +126,8 @@ internal sealed class PageResult
     public List<IncomingMessage>? Fresh { get; init; }
     public List<PrintMessage>? Messages { get; init; }
     public PrintFrame? Frame { get; init; }
+    public InteractiveView? Interaction { get; init; }
 }
 
-internal sealed record IncomingMessage(string Id, string Text);
+internal sealed record IncomingMessage(string Id, string Text, List<InteractiveOption>? Options = null);
+internal sealed record InteractiveView(Guid Token, string Kind, string Title, List<InteractiveOption> Options, string Signature);

@@ -1,0 +1,24 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="WhatsBrowser" Manufacturer="gasharaujo" Version="$(var.AppVersion)"
+           UpgradeCode="{B2869E32-4587-4AE9-BD80-64C4F203DD65}" Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="Uma versão mais recente do WhatsBrowser já está instalada." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="UserPrograms" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="WhatsBrowser">
+          <Component Id="AppFiles" Guid="{F9A94314-06D1-43AB-B425-138654A65839}" Bitness="always64">
+            <File Id="AppExe" Source="$(var.AppPath)" Name="WhatsBrowser.exe" />
+            <Shortcut Id="StartMenuLink" Directory="ProgramMenuFolder" Name="WhatsBrowser"
+                      Target="[#AppExe]" WorkingDirectory="INSTALLFOLDER" />
+            <RegistryValue Root="HKCU" Key="Software\WhatsBrowser" Name="Installed"
+                           Value="1" Type="integer" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Application">
+      <ComponentRef Id="AppFiles" />
+    </Feature>
+  </Package>
+</Wix>
