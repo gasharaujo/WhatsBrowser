@@ -4,20 +4,25 @@ namespace WhatsBrowser;
 
 internal sealed class FlowCanvas : Control
 {
-    private const int WidthInWorld = 256;
-    private const int HeaderHeight = 44;
-    private const int BranchHeight = 26;
-    private const float MinZoom = 0.07f;
-    private const float MaxZoom = 1.75f;
+    public const int InputPort = -2;
+    public const int FullOutput = -1;
+    private const int CardWidth = 292;
+    private const int HeaderHeight = 42;
+    private const int RowsTop = 113;
+    private const int RowHeight = 29;
+    private const float MinZoom = .06f;
+    private const float MaxZoom = 1.8f;
+    private readonly ContextMenuStrip portMenu = new();
+    private readonly ToolTip hints = new();
     private ReplyFlow? flow;
     private Guid selected;
     private int branch;
-    private (Guid Node, int Branch)? pending;
-    private PointF offset = new(10, 10);
+    private (Guid Node, int Output)? pending;
+    private PointF offset = new(12, 12);
+    private PointF pointer;
     private float zoom = 1;
     private Point mouseStart;
     private PointF originalOffset;
-    private PointF pointer;
     private Guid? dragStage;
     private Point dragStart;
     private Point dragPosition;
@@ -27,6 +32,9 @@ internal sealed class FlowCanvas : Control
     public event Action<Guid, int>? StageSelected;
     public event Action<Guid, Point>? StageMoved;
     public event Action<Guid, int, Guid>? ConnectRequested;
+    public event Action<Guid, int, PortSide>? PortMoved;
+    public event Action<Guid>? WaitToggled;
+    public event Action<Guid, bool>? ScriptRequested;
 
     public FlowCanvas()
     {
@@ -34,7 +42,14 @@ internal sealed class FlowCanvas : Control
         ResizeRedraw = true;
         BackColor = Ui.Canvas;
         TabStop = true;
-        AccessibleName = "Canvas de entradas e saídas";
+        AccessibleName = "Canvas de blocos e conexões";
+        hints.SetToolTip(this, "Arraste o título para mover o bloco. Use a roda para aproximar e o botão direito no conector para mudar de face.");
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { portMenu.Dispose(); hints.Dispose(); }
+        base.Dispose(disposing);
     }
 
     public void Present(ReplyFlow flow, Guid selected, int branch)
@@ -51,47 +66,61 @@ internal sealed class FlowCanvas : Control
         Invalidate();
     }
 
-    public Point NewStagePoint()
+    public static bool Waits(ReplyFlow flow, FlowStage stage) => stage.WaitForInput ??
+        !flow.Stages.Any(origin => origin.ContinueWithSameInput && origin.Branches.Any(rule => rule.NextStageId == stage.Id));
+
+    public Point NewStagePoint() => FreePoint(Point.Round(ToWorld(new PointF(ClientSize.Width * .43f, ClientSize.Height * .25f))));
+
+    public Point TargetPoint(FlowStage source, PortSide side)
     {
-        var point = Point.Round(ToWorld(new PointF(ClientSize.Width * .48f, ClientSize.Height * .4f)));
+        var bounds = BoundsOf(source);
+        var point = side switch
+        {
+            PortSide.Left => new Point((int)bounds.Left - CardWidth - 95, source.Y),
+            PortSide.Right => new Point((int)bounds.Right + 95, source.Y),
+            PortSide.Top => new Point(source.X, source.Y - RowsTop - RowHeight - 108),
+            _ => new Point(source.X, (int)bounds.Bottom + 105),
+        };
+        return FreePoint(point);
+    }
+
+    private Point FreePoint(Point point)
+    {
         if (flow is null) return point;
-        for (var i = 0; i < flow.Stages.Count && flow.Stages.Any(stage => BoundsOf(stage).IntersectsWith(new RectangleF(point.X, point.Y, WidthInWorld, 72))); i++)
-            point.Y += 94;
+        for (var i = 0; i < flow.Stages.Count &&
+            flow.Stages.Any(stage => BoundsOf(stage).IntersectsWith(new RectangleF(point.X, point.Y, CardWidth, RowsTop + RowHeight))); i++)
+            point.Y += RowsTop + RowHeight + 36;
         return point;
     }
 
     public void Fit()
     {
         if (flow is null) return;
-        if (ClientSize.Width < 100 || ClientSize.Height < 85)
-        {
-            resizeFit = true;
-            return;
-        }
+        if (ClientSize.Width < 100 || ClientSize.Height < 85) { resizeFit = true; return; }
         var bounds = flow.Stages.Select(BoundsOf).Aggregate(RectangleF.Union);
-        zoom = Math.Clamp(Math.Min((ClientSize.Width - 44) / bounds.Width, (ClientSize.Height - 46) / bounds.Height), MinZoom, 1.1f);
-        offset = new PointF((ClientSize.Width - bounds.Width * zoom) / 2 - bounds.X * zoom,
-            (ClientSize.Height - bounds.Height * zoom) / 2 - bounds.Y * zoom);
-        Invalidate();
+        zoom = Math.Clamp(Math.Min((Width - 48) / bounds.Width, (Height - 55) / bounds.Height), MinZoom, 1.15f);
+        Center(bounds);
     }
 
     public void CenterOn(FlowStage stage)
     {
-        var rect = BoundsOf(stage);
-        if (zoom < .55f) zoom = .75f;
-        offset = new PointF(ClientSize.Width / 2f - (rect.X + rect.Width / 2) * zoom,
-            ClientSize.Height / 2f - (rect.Y + Math.Min(120, rect.Height) / 2) * zoom);
+        if (zoom < .55f) zoom = .78f;
+        var bounds = BoundsOf(stage);
+        bounds.Height = Math.Min(160, bounds.Height);
+        Center(bounds);
+    }
+
+    private void Center(RectangleF bounds)
+    {
+        offset = new PointF((Width - bounds.Width * zoom) / 2 - bounds.X * zoom,
+            (Height - bounds.Height * zoom) / 2 - bounds.Y * zoom);
         Invalidate();
     }
 
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
-        if (resizeFit && ClientSize.Width >= 100 && ClientSize.Height >= 85)
-        {
-            resizeFit = false;
-            Fit();
-        }
+        if (resizeFit && Width >= 100 && Height >= 85) { resizeFit = false; Fit(); }
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -99,146 +128,283 @@ internal sealed class FlowCanvas : Control
         base.OnPaint(e);
         if (flow is null) return;
         var graphics = e.Graphics;
-        var gap = Math.Max(12, 24 * zoom);
-        using var dots = new SolidBrush(Color.FromArgb(210, 223, 214));
+        var gap = Math.Max(13, 23 * zoom);
+        using var dots = new SolidBrush(Color.FromArgb(197, 214, 205));
         for (var x = offset.X % gap; x < Width; x += gap)
             for (var y = offset.Y % gap; y < Height; y += gap)
-                graphics.FillRectangle(dots, x, y, 1.4f, 1.4f);
+                graphics.FillEllipse(dots, x, y, 1.6f, 1.6f);
 
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
         var state = graphics.Save();
         graphics.TranslateTransform(offset.X, offset.Y);
         graphics.ScaleTransform(zoom, zoom);
-        var nodes = flow.Stages.ToDictionary(stage => stage.Id);
-        using var edge = new Pen(Color.FromArgb(101, 153, 123), 2 / Math.Max(zoom, .55f));
-        using var picked = new Pen(Ui.Green, 2.6f / Math.Max(zoom, .55f));
-        using var dash = new Pen(Ui.Green, 2 / Math.Max(zoom, .55f)) { DashStyle = DashStyle.Dash };
-        foreach (var from in flow.Stages)
-            for (var i = 0; i < from.Branches.Count; i++)
-                if (from.Branches[i].NextStageId is { } to && nodes.TryGetValue(to, out var target))
-                    DrawEdge(graphics, from.Id == selected && i == branch ? picked : edge,
-                        OutPort(BoundsOf(from), i), new PointF(BoundsOf(target).Left, BoundsOf(target).Top + 21));
-        if (pending is { } wire && nodes.TryGetValue(wire.Node, out var origin) && wire.Branch < origin.Branches.Count)
-            DrawEdge(graphics, dash, OutPort(BoundsOf(origin), wire.Branch), pointer);
+        var nodes = flow.Stages.ToDictionary(stage => stage.Id, stage => (Box: BoundsOf(stage), Ports: GetPorts(stage)));
+        using var edge = new Pen(Color.FromArgb(91, 137, 115), 1.8f / Math.Max(zoom, .65f));
+        using var picked = new Pen(Ui.Green, 2.8f / Math.Max(zoom, .65f));
+        using var dash = new Pen(Ui.Green, 2 / Math.Max(zoom, .65f)) { DashStyle = DashStyle.Dash };
+        foreach (var (id, node) in nodes)
+            foreach (var outgoing in node.Ports.Where(port => port.Index != InputPort))
+                if (outgoing.Target is { } to && nodes.TryGetValue(to, out var target))
+                    DrawEdge(graphics, id == selected && (outgoing.Index == branch || outgoing.Index == FullOutput) ? picked : edge,
+                        outgoing, target.Ports[0]);
+        if (pending is { } wire && nodes.TryGetValue(wire.Node, out var origin))
+        {
+            var port = origin.Ports.FirstOrDefault(port => port.Index == wire.Output);
+            if (port is not null) DrawEdge(graphics, dash, port, null, pointer);
+        }
 
-        var view = RectangleF.FromLTRB(ToWorld(PointF.Empty).X, ToWorld(PointF.Empty).Y,
-            ToWorld(new PointF(Width, Height)).X, ToWorld(new PointF(Width, Height)).Y);
-        using var nameFont = new Font("Segoe UI", 16, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var bodyFont = new Font("Segoe UI", 13, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var compactFont = new Font("Segoe UI", 11, FontStyle.Bold, GraphicsUnit.Pixel);
+        var start = ToWorld(PointF.Empty);
+        var end = ToWorld(new PointF(Width, Height));
+        var view = RectangleF.FromLTRB(start.X - 12, start.Y - 12, end.X + 12, end.Y + 12);
+        using var title = new Font("Segoe UI", 16, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var body = new Font("Segoe UI", 13, FontStyle.Regular, GraphicsUnit.Pixel);
+        using var small = new Font("Segoe UI", 12, FontStyle.Regular, GraphicsUnit.Pixel);
         using var ink = new SolidBrush(Ui.Ink);
         using var muted = new SolidBrush(Ui.Muted);
         using var green = new SolidBrush(Ui.Green);
-        using var highlight = new SolidBrush(Color.FromArgb(228, 244, 234));
+        using var pale = new SolidBrush(Color.FromArgb(224, 241, 231));
+        using var soft = new SolidBrush(Color.FromArgb(245, 249, 247));
         using var border = new Pen(Ui.Border);
         using var focus = new Pen(Ui.Green, 2);
         using var text = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
         foreach (var stage in flow.Stages)
         {
-            var box = BoundsOf(stage);
+            var node = nodes[stage.Id];
+            var box = node.Box;
             if (!view.IntersectsWith(box)) continue;
-            var isSelected = stage.Id == selected;
-            graphics.FillRectangle(Brushes.White, box);
-            graphics.FillRectangle(isSelected ? highlight : Brushes.White, box.X, box.Y, box.Width, HeaderHeight);
-            graphics.DrawRectangle(isSelected ? focus : border, box.X, box.Y, box.Width, box.Height);
-            if (zoom < .23f) continue;
+            var active = stage.Id == selected;
             var initial = stage.Id == flow.StartStageId;
-            var marker = stage.ContinueWithSameInput ? (initial ? "INÍCIO · SEM ESPERA" : "SEM ESPERA") : initial ? "INÍCIO" : "";
-            var markerWidth = marker.Length == 0 ? 0 : graphics.MeasureString(marker, compactFont).Width + 6;
-            graphics.DrawString(stage.Name, nameFont, ink, new RectangleF(box.X + 12, box.Y + 10, box.Width - markerWidth - 23, 25), text);
-            if (marker.Length > 0) graphics.DrawString(marker, compactFont, green, box.Right - markerWidth - 6, box.Y + 14);
-            if (stage.Branches.Count == 0)
-                graphics.DrawString("Adicione uma saída no painel abaixo", bodyFont, muted, box.X + 12, box.Y + HeaderHeight + 3);
-            for (var i = 0; i < stage.Branches.Count; i++)
+            using var frame = Rounded(box, 10);
+            graphics.FillPath(Brushes.White, frame);
+            graphics.DrawPath(active ? focus : border, frame);
+            if (zoom >= .25f)
             {
-                var rule = stage.Branches[i];
-                var port = OutPort(box, i);
-                if (isSelected && i == branch)
-                    graphics.FillRectangle(highlight, box.X + 2, port.Y - 12, box.Width - 4, 24);
-                var caption = RuleEditor.BranchLabel(rule);
-                graphics.DrawString(caption, bodyFont, ink, new RectangleF(box.X + 12, port.Y - 9, box.Width - 42, 20), text);
-                graphics.FillEllipse(rule.NextStageId is not null ? green : Brushes.White, port.X - 5, port.Y - 5, 10, 10);
-                graphics.DrawEllipse(focus, port.X - 5, port.Y - 5, 10, 10);
+                var header = new RectangleF(box.X + 1, box.Y + 1, box.Width - 2, HeaderHeight);
+                using var headerPath = Rounded(header, 9);
+                graphics.FillPath(initial || active ? pale : soft, headerPath);
+                graphics.DrawString(stage.Name, title, ink, new RectangleF(box.X + 12, box.Y + 10, box.Width - (initial ? 70 : 23), 24), text);
+                if (initial) graphics.DrawString("Início", small, green, box.Right - 48, box.Y + 13);
+                var check = WaitBounds(box);
+                var tick = new RectangleF(check.X, check.Y + 2, 15, 15);
+                var waits = Waits(flow, stage);
+                graphics.FillRectangle(waits ? green : Brushes.White, tick);
+                graphics.DrawRectangle(focus, tick.X, tick.Y, tick.Width, tick.Height);
+                if (waits)
+                {
+                    using var white = new Pen(Color.White, 1.8f);
+                    graphics.DrawLines(white, [new PointF(tick.X + 3, tick.Y + 8), new(tick.X + 6, tick.Y + 11), new(tick.X + 12, tick.Y + 4)]);
+                }
+                graphics.DrawString("Esperar entrada", body, ink, check.X + 23, check.Y);
+                DrawButton(ScriptBounds(box, false), "Script pré-saída", stage.PreScript.Length > 0);
+                DrawButton(ScriptBounds(box, true), "Script completo", stage.FullScript is not null);
+                if (stage.FullScript is not null)
+                {
+                    var target = flow.Stages.FirstOrDefault(item => item.Id == stage.FullScriptTarget)?.Name ?? "Finalizar";
+                    graphics.DrawString($"Destino  ·  {target}", body, ink, RowBounds(box, 0), text);
+                }
+                else if (stage.Branches.Count == 0)
+                    graphics.DrawString("Nenhuma saída", body, muted, RowBounds(box, 0), text);
+                else
+                    for (var i = 0; i < stage.Branches.Count; i++)
+                    {
+                        var row = RowBounds(box, i);
+                        if (active && i == branch) graphics.FillRectangle(pale, row);
+                        var rule = stage.Branches[i];
+                        graphics.DrawString(RuleEditor.BranchLabel(rule), body, ink, new RectangleF(row.X + 4, row.Y + 4, row.Width * .57f, 24), text);
+                        graphics.DrawString(ActionText(rule.Action), small, muted,
+                            new RectangleF(row.X + row.Width * .59f, row.Y + 5, row.Width * .4f, 24), text);
+                    }
+            }
+            foreach (var port in node.Ports)
+            {
+                var square = new RectangleF(port.Point.X - 5, port.Point.Y - 5, 10, 10);
+                if (port.Index == InputPort)
+                {
+                    graphics.FillRectangle(Brushes.White, square);
+                    graphics.DrawRectangle(focus, square.X, square.Y, square.Width, square.Height);
+                }
+                else
+                {
+                    graphics.FillEllipse(port.Target is null ? Brushes.White : green, square);
+                    graphics.DrawEllipse(focus, square);
+                }
             }
         }
+
+        void DrawButton(RectangleF bounds, string label, bool configured)
+        {
+            using var shape = Rounded(bounds, 5);
+            graphics.FillPath(configured ? pale : soft, shape);
+            graphics.DrawPath(border, shape);
+            graphics.DrawString(label, small, ink, bounds.X + 8, bounds.Y + 5);
+        }
+
         graphics.Restore(state);
-        using var status = new SolidBrush(Ui.Muted);
-        graphics.DrawString(pending is null ? $"{zoom:P0}  ·  Roda para ampliar" : "Clique na próxima entrada · Esc para cancelar",
-            Font, status, 8, Height - Font.Height - 6);
+        var footer = pending is null ? $"{zoom:P0}  ·  Botão direito no conector para mudar a face" :
+            "Selecione o bloco de destino · Esc para cancelar";
+        var footerWidth = graphics.MeasureString(footer, Font).Width + 14;
+        graphics.FillRectangle(Brushes.White, 6, Height - Font.Height - 11, footerWidth, Font.Height + 7);
+        graphics.DrawString(footer, Font, muted, 12, Height - Font.Height - 8);
     }
 
-    private static void DrawEdge(Graphics graphics, Pen pen, PointF from, PointF to)
+    private static string ActionText(ReplyAction action) => action switch
     {
-        var bend = Math.Clamp(Math.Abs(to.X - from.X) * .45f, 38, 210);
-        graphics.DrawBezier(pen, from, new PointF(from.X + bend, from.Y), new PointF(to.X - bend, to.Y), to);
-        graphics.DrawLine(pen, to, new PointF(to.X - 7, to.Y - 4));
-        graphics.DrawLine(pen, to, new PointF(to.X - 7, to.Y + 4));
+        ReplyAction.Text => "Enviar texto",
+        ReplyAction.None => "Não enviar",
+        ReplyAction.Script => "JavaScript",
+        _ => "Selecionar opção",
+    };
+
+    private static GraphicsPath Rounded(RectangleF box, float radius)
+    {
+        var curve = new GraphicsPath();
+        var d = radius * 2;
+        curve.AddArc(box.Left, box.Top, d, d, 180, 90);
+        curve.AddArc(box.Right - d, box.Top, d, d, 270, 90);
+        curve.AddArc(box.Right - d, box.Bottom - d, d, d, 0, 90);
+        curve.AddArc(box.Left, box.Bottom - d, d, d, 90, 90);
+        curve.CloseFigure();
+        return curve;
     }
+
+    private static void DrawEdge(Graphics graphics, Pen pen, Port from, Port? to, PointF free = default)
+    {
+        var end = to?.Point ?? free;
+        var start = from.Point;
+        var first = Normal(from.Side);
+        var last = to is null ? PointF.Empty : Normal(to.Side);
+        var distance = Math.Clamp((Math.Abs(end.X - start.X) + Math.Abs(end.Y - start.Y)) * .38f, 30, 170);
+        graphics.DrawBezier(pen, start, new PointF(start.X + first.X * distance, start.Y + first.Y * distance),
+            new PointF(end.X + last.X * distance, end.Y + last.Y * distance), end);
+        if (to is null) return;
+        graphics.DrawLine(pen, end, new PointF(end.X + last.X * 10 - last.Y * 4, end.Y + last.Y * 10 + last.X * 4));
+        graphics.DrawLine(pen, end, new PointF(end.X + last.X * 10 + last.Y * 4, end.Y + last.Y * 10 - last.X * 4));
+    }
+
+    private static PointF Normal(PortSide side) => side switch
+    {
+        PortSide.Top => new(0, -1), PortSide.Bottom => new(0, 1), PortSide.Left => new(-1, 0), _ => new(1, 0),
+    };
 
     private RectangleF BoundsOf(FlowStage stage)
     {
         var at = dragStage == stage.Id ? dragPosition : new Point(stage.X, stage.Y);
-        return new RectangleF(at.X, at.Y, WidthInWorld, HeaderHeight + Math.Max(1, stage.Branches.Count) * BranchHeight + 6);
+        var rows = stage.FullScript is null ? Math.Max(1, stage.Branches.Count) : 1;
+        var width = stage.FullScript is null ? Math.Max(CardWidth, (stage.Branches.Count + 2) * 17) : CardWidth;
+        return new RectangleF(at.X, at.Y, width, RowsTop + rows * RowHeight + 8);
     }
 
-    private static PointF OutPort(RectangleF box, int index) => new(box.Right, box.Top + HeaderHeight + index * BranchHeight + BranchHeight / 2f);
+    private static RectangleF WaitBounds(RectangleF box) => new(box.X + 12, box.Y + 52, 155, 22);
+    private static RectangleF ScriptBounds(RectangleF box, bool full) => new(box.X + (full ? 145 : 12), box.Y + 77, full ? 126 : 123, 26);
+    private static RectangleF RowBounds(RectangleF box, int index) => new(box.X + 10, box.Y + RowsTop + index * RowHeight, box.Width - 20, RowHeight - 2);
+
+    private Port[] GetPorts(FlowStage stage)
+    {
+        var box = BoundsOf(stage);
+        var specs = new List<(int Index, PortSide Side, Guid? Target)> { (InputPort, stage.InputSide, null) };
+        if (stage.FullScript is not null) specs.Add((FullOutput, stage.FullScriptOutputSide, stage.FullScriptTarget));
+        else for (var i = 0; i < stage.Branches.Count; i++) specs.Add((i, stage.Branches[i].OutputSide, stage.Branches[i].NextStageId));
+        var counts = specs.GroupBy(spec => spec.Side).ToDictionary(group => group.Key, group => group.Count());
+        var ranks = new int[4];
+        return specs.Select(spec =>
+        {
+            var fraction = (float)++ranks[(int)spec.Side] / (counts[spec.Side] + 1);
+            var point = spec.Side switch
+            {
+                PortSide.Top => new PointF(box.Left + box.Width * fraction, box.Top),
+                PortSide.Bottom => new PointF(box.Left + box.Width * fraction, box.Bottom),
+                PortSide.Left => new PointF(box.Left, box.Top + box.Height * fraction),
+                _ => new PointF(box.Right, box.Top + box.Height * fraction),
+            };
+            return new Port(spec.Index, spec.Side, point, spec.Target);
+        }).ToArray();
+    }
+
     private PointF ToWorld(PointF screen) => new((screen.X - offset.X) / zoom, (screen.Y - offset.Y) / zoom);
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
-        if (flow is null || e.Button is not (MouseButtons.Left or MouseButtons.Middle)) return;
+        if (flow is null) return;
         Focus();
-        var point = ToWorld(e.Location);
-        pointer = point;
-        if (e.Button == MouseButtons.Left)
+        pointer = ToWorld(e.Location);
+        var target = flow.Stages.AsEnumerable().Reverse().FirstOrDefault(stage => BoundsOf(stage).Contains(pointer));
+        if (e.Button == MouseButtons.Left && pending is { } wire && target is not null)
         {
-            var target = flow.Stages.AsEnumerable().Reverse().FirstOrDefault(stage => BoundsOf(stage).Contains(point));
-            if (pending is { } wire && target is not null)
-            {
-                CancelConnection();
-                ConnectRequested?.Invoke(wire.Node, wire.Branch, target.Id);
-                return;
-            }
+            CancelConnection();
+            ConnectRequested?.Invoke(wire.Node, wire.Output, target.Id);
+            return;
+        }
+        if (e.Button is MouseButtons.Left or MouseButtons.Right)
             foreach (var stage in flow.Stages.AsEnumerable().Reverse())
             {
+                var tolerance = Math.Min(14, 8 / zoom);
                 var box = BoundsOf(stage);
-                for (var i = 0; i < stage.Branches.Count; i++)
+                box.Inflate(tolerance, tolerance);
+                if (!box.Contains(pointer)) continue;
+                var port = GetPorts(stage).FirstOrDefault(port => Math.Abs(port.Point.X - pointer.X) <= tolerance &&
+                    Math.Abs(port.Point.Y - pointer.Y) <= tolerance);
+                if (port is null) continue;
+                if (e.Button == MouseButtons.Right) PickSide(stage, port, e.Location);
+                else if (port.Index != InputPort)
                 {
-                    var port = OutPort(box, i);
-                    var tolerance = Math.Min(15, 11 / zoom);
-                    if (Math.Abs(port.X - point.X) > tolerance || Math.Abs(port.Y - point.Y) > tolerance) continue;
-                    StageSelected?.Invoke(stage.Id, i);
-                    pending = (stage.Id, i);
+                    StageSelected?.Invoke(stage.Id, port.Index);
+                    pending = (stage.Id, port.Index);
                     Invalidate();
-                    return;
                 }
+                else if (pending is { } connector)
+                {
+                    CancelConnection();
+                    ConnectRequested?.Invoke(connector.Node, connector.Output, stage.Id);
+                }
+                return;
             }
-            if (target is not null)
-            {
-                var row = (int)Math.Floor((point.Y - BoundsOf(target).Top - HeaderHeight) / BranchHeight);
-                StageSelected?.Invoke(target.Id, Math.Max(row, 0));
-                if (row >= 0) return;
-                dragStage = target.Id;
-                dragStart = dragPosition = new Point(target.X, target.Y);
-            }
-            else panning = true;
+
+        if (e.Button == MouseButtons.Left && target is not null)
+        {
+            var box = BoundsOf(target);
+            if (zoom >= .25f && WaitBounds(box).Contains(pointer)) { WaitToggled?.Invoke(target.Id); return; }
+            if (zoom >= .25f && ScriptBounds(box, false).Contains(pointer)) { ScriptRequested?.Invoke(target.Id, false); return; }
+            if (zoom >= .25f && ScriptBounds(box, true).Contains(pointer)) { ScriptRequested?.Invoke(target.Id, true); return; }
+            var row = (int)Math.Floor((pointer.Y - box.Top - RowsTop) / RowHeight);
+            StageSelected?.Invoke(target.Id, target.FullScript is not null ? FullOutput : Math.Max(row, 0));
+            if (zoom >= .25f && pointer.Y > box.Top + HeaderHeight) return;
+            dragStage = target.Id;
+            dragStart = dragPosition = new Point(target.X, target.Y);
         }
-        else panning = true;
+        else if (e.Button is MouseButtons.Left or MouseButtons.Middle) panning = true;
+        else return;
         mouseStart = e.Location;
         originalOffset = offset;
         Capture = true;
+    }
+
+    private void PickSide(FlowStage stage, Port port, Point location)
+    {
+        while (portMenu.Items.Count > 0)
+        {
+            var item = portMenu.Items[0];
+            portMenu.Items.RemoveAt(0);
+            item.Dispose();
+        }
+        portMenu.Items.Add(new ToolStripLabel(port.Index == InputPort ? "Entrada do bloco" : "Saída do bloco"));
+        var labels = new[] { "Em cima", "Embaixo", "À esquerda", "À direita" };
+        foreach (var side in Enum.GetValues<PortSide>())
+        {
+            var item = new ToolStripMenuItem(labels[(int)side]) { Checked = port.Side == side };
+            item.Click += (_, _) => PortMoved?.Invoke(stage.Id, port.Index, side);
+            portMenu.Items.Add(item);
+        }
+        portMenu.Show(this, location);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
         if (dragStage is not null)
-        {
             dragPosition = new Point(
                 Math.Clamp(dragStart.X + (int)((e.X - mouseStart.X) / zoom), -RuleEngine.MaxCoordinate, RuleEngine.MaxCoordinate),
                 Math.Clamp(dragStart.Y + (int)((e.Y - mouseStart.Y) / zoom), -RuleEngine.MaxCoordinate, RuleEngine.MaxCoordinate));
-        }
         else if (panning)
             offset = new PointF(originalOffset.X + e.X - mouseStart.X, originalOffset.Y + e.Y - mouseStart.Y);
         pointer = ToWorld(e.Location);
@@ -276,11 +442,9 @@ internal sealed class FlowCanvas : Control
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (keyData == Keys.Escape && pending is not null)
-        {
-            CancelConnection();
-            return true;
-        }
+        if (keyData == Keys.Escape && pending is not null) { CancelConnection(); return true; }
         return base.ProcessCmdKey(ref msg, keyData);
     }
+
+    private sealed record Port(int Index, PortSide Side, PointF Point, Guid? Target);
 }

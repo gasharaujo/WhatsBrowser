@@ -9,18 +9,22 @@ using Jint.Runtime;
 namespace WhatsBrowser;
 
 public enum RuleOperator { Contains, Equals, StartsWith, EndsWith, Any, Regex, HasOption }
-public enum ReplyAction { Text, QuickReply, MenuItem, OpenFlow, FlowButton, FlowField, None, Script }
+public enum ReplyAction { Text, QuickReply, MenuItem, OpenFlow, FlowButton, FlowField, None, Script, SelectOption }
+public enum PortSide { Top, Bottom, Left, Right }
 
-public sealed record InteractiveOption(string Id, string Kind, string Label);
+public sealed record InteractiveOption(string Id, string Kind, string Label, string? Description = null,
+    string? Field = null, string? FieldType = null, string? FieldValue = null);
 public sealed record ReplyRule(string Name, RuleOperator Operator, string Match, string Reply, Guid? NextStageId = null,
-    ReplyAction Action = ReplyAction.Text, string Value = "");
+    ReplyAction Action = ReplyAction.Text, string Value = "", PortSide OutputSide = PortSide.Bottom);
 
-public sealed record FlowStage(Guid Id, string Name, int X, int Y, List<ReplyRule> Branches, bool ContinueWithSameInput = false)
+public sealed record FlowStage(Guid Id, string Name, int X, int Y, List<ReplyRule> Branches, bool ContinueWithSameInput = false,
+    bool? WaitForInput = null, string PreScript = "", string? FullScript = null, Guid? FullScriptTarget = null,
+    PortSide InputSide = PortSide.Top, PortSide FullScriptOutputSide = PortSide.Bottom)
 {
     public override string ToString() => Name;
 }
 
-public sealed record FlowOpening(bool Enabled, string Text);
+public sealed record FlowOpening(bool Enabled, string Text, bool SendWithoutConfirmation = false);
 
 public sealed record ReplyFlow(int Version, Guid StartStageId, bool NormalizeInput, List<FlowStage> Stages,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] List<ReplyRule>? Rules = null,
@@ -30,24 +34,40 @@ public sealed record ReplyFlow(int Version, Guid StartStageId, bool NormalizeInp
     {
         get
         {
-            var start = new FlowStage(Guid.NewGuid(), "Entrada inicial", 70, 75, []);
-            return new ReplyFlow(2, start.Id, false, [start]);
+            var start = new FlowStage(Guid.NewGuid(), "Bloco inicial", 70, 75, [], WaitForInput: true);
+            return new ReplyFlow(3, start.Id, false, [start]);
         }
     }
 
     public ReplyFlow Copy() => this with { Stages = Stages.Select(stage => stage with { Branches = [..stage.Branches] }).ToList() };
 }
 
-public sealed record FlowStep(FlowStage Stage, ReplyRule? Branch, FlowStage Next, string Input, string? ScriptOutput = null);
+public sealed record ScriptCommand(string Kind, string? Text = null, int Index = 0, JsonElement Values = default)
+{
+    public string Display => Kind switch
+    {
+        "send" => Text ?? "",
+        "menu" => $"Selecionar opção {Index}",
+        _ => "Responder formulário",
+    };
+}
+
+public sealed record FlowStep(FlowStage Stage, ReplyRule? Branch, FlowStage Next, string Input, string? ScriptOutput = null)
+{
+    public List<ScriptCommand> Commands { get; } = [];
+    public bool ConsumesInput => Branch is not null || Commands.Count > 0 || Stage.PreScript.Length > 0;
+}
 
 public sealed class FlowRun
 {
     private static readonly JsonSerializerOptions ScriptJson = new(JsonSerializerDefaults.Web);
     private readonly ReplyFlow flow;
     private readonly Dictionary<Guid, FlowStage> stages;
-    private string variables = "{}";
+    private JsonElement variables = JsonSerializer.SerializeToElement(new Dictionary<string, object>());
     public FlowStage Current { get; private set; }
     public string? OpeningMessage => flow.Opening is { Enabled: true } opening ? opening.Text.Trim() : null;
+    public bool SendOpeningImmediately => flow.Opening is { Enabled: true, SendWithoutConfirmation: true };
+    public bool StartsImmediately => Current.WaitForInput == false;
 
     public FlowRun(ReplyFlow flow)
     {
@@ -57,34 +77,63 @@ public sealed class FlowRun
     }
 
     public FlowStep Evaluate(string message, IReadOnlyList<InteractiveOption>? options = null)
-        => EvaluateInput(message, flow.NormalizeInput ? RuleEngine.Preprocess(message) : message, options);
+        => EvaluateInput(message, Normalize(message), options);
 
-    private FlowStep EvaluateInput(string message, string input, IReadOnlyList<InteractiveOption>? options)
+    internal string Normalize(string message) => flow.NormalizeInput ? RuleEngine.Preprocess(message) : message;
+
+    internal FlowStep EvaluateInput(string message, string input, IReadOnlyList<InteractiveOption>? options)
     {
-        var branch = RuleEngine.FindMatch(Current.Branches, input, flow.NormalizeInput, options);
+        var commands = new List<ScriptCommand>();
+        if (Current.PreScript.Length > 0)
+            input = RunScript(Current.PreScript, message, input, options, commands) ?? input;
+        var branch = Current.FullScript is not null
+            ? new ReplyRule("Script completo", RuleOperator.Any, "", "", Current.FullScriptTarget, ReplyAction.None)
+            : RuleEngine.FindMatch(Current.Branches.Select(Resolve), input, flow.NormalizeInput, options);
         var next = branch is null ? Current : stages[branch.NextStageId ?? flow.StartStageId];
-        var output = branch?.Action == ReplyAction.Script ? RunScript(branch.Reply, message, input, options) : null;
-        return new FlowStep(Current, branch, next, input, output);
+        var script = Current.FullScript ?? (branch?.Action == ReplyAction.Script ? branch.Reply : "");
+        var output = script.Length > 0 ? RunScript(script, message, input, options, commands, branch?.Action == ReplyAction.Script) : null;
+        var step = new FlowStep(Current, branch, next, input, output);
+        step.Commands.AddRange(commands);
+        return step;
+    }
+
+    private ReplyRule Resolve(ReplyRule branch) => branch with
+    {
+        Match = RuleEngine.Expand(branch.Match, variables),
+        Reply = branch.Action == ReplyAction.Script ? branch.Reply : RuleEngine.Expand(branch.Reply, variables),
+        Value = RuleEngine.Expand(branch.Value, variables),
+    };
+
+    internal bool Advance(FlowStep step)
+    {
+        Current = step.Next;
+        return step.Branch?.NextStageId is not null && (Current.WaitForInput == false ||
+            Current.WaitForInput is null && step.Stage.ContinueWithSameInput &&
+            step.Branch.Action is not (ReplyAction.OpenFlow or ReplyAction.FlowButton or ReplyAction.FlowField));
+    }
+
+    internal void Visit(HashSet<Guid> visited)
+    {
+        if (!visited.Add(Current.Id))
+            throw new InvalidOperationException($"O fluxo voltou a “{Current.Name}” com a mesma entrada. Marque Esperar entrada em um dos blocos do ciclo.");
     }
 
     public IEnumerable<FlowStep> ProcessMessage(string message, IReadOnlyList<InteractiveOption>? options = null)
     {
-        var input = flow.NormalizeInput ? RuleEngine.Preprocess(message) : message;
+        var input = Normalize(message);
         var visited = new HashSet<Guid>();
-        while (visited.Add(Current.Id))
+        while (true)
         {
+            Visit(visited);
             var step = EvaluateInput(message, input, options);
             yield return step;
-            Current = step.Next;
-            if (!step.Stage.ContinueWithSameInput || step.Branch?.NextStageId is null ||
-                step.Branch.Action is ReplyAction.OpenFlow or ReplyAction.FlowButton or ReplyAction.FlowField)
-                yield break;
+            if (!Advance(step)) yield break;
             input = step.ScriptOutput ?? input;
         }
-        throw new InvalidOperationException($"O fluxo voltou ao bloco “{Current.Name}” sem esperar uma nova mensagem. Desative o avanço imediato em um dos blocos do ciclo.");
     }
 
-    private string? RunScript(string source, string message, string input, IReadOnlyList<InteractiveOption>? options)
+    private string? RunScript(string source, string message, string input, IReadOnlyList<InteractiveOption>? options,
+        List<ScriptCommand> commands, bool legacy = false)
     {
         try
         {
@@ -97,21 +146,51 @@ public sealed class FlowRun
                 settings.DisableStringCompilation();
                 settings.Constraints.RegexTimeout = TimeSpan.FromMilliseconds(50);
             });
+            var controls = options ?? [];
+            var choices = controls.Where(option => option.Kind is "button" or "option" or "flow")
+                .Select(option => string.IsNullOrWhiteSpace(option.Description) ? new[] { option.Label } : new[] { option.Label, option.Description });
+            var fields = controls.Where(option => option.Field is not null && option.FieldType is not null)
+                .GroupBy(option => option.Field!, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.First().FieldType!, StringComparer.Ordinal);
             engine.SetValue("message", message).SetValue("input", input)
-                .SetValue("optionsJson", JsonSerializer.Serialize(options ?? [], ScriptJson))
-                .SetValue("variablesJson", variables);
+                .SetValue("optionsJson", legacy ? JsonSerializer.Serialize(controls, ScriptJson) : JsonSerializer.Serialize(choices))
+                .SetValue("fieldsJson", JsonSerializer.Serialize(fields))
+                .SetValue("variablesJson", variables.GetRawText());
             var result = engine.Evaluate("""
                 (() => {
                     const options = JSON.parse(optionsJson);
-                    const variables = JSON.parse(variablesJson);
+                    const fields = JSON.parse(fieldsJson);
+                    const variables = Object.assign(Object.create(null), JSON.parse(variablesJson));
                     const stringify = JSON.stringify;
-                    const output = (function (input, message, options, variables) {
+                    const parse = JSON.parse;
+                    const commands = [];
+                    const queue = command => {
+                        if (commands.length >= 24) throw new RangeError("Limite de ações do script atingido.");
+                        commands.push(command);
+                    };
+                    const send = text => {
+                        if (typeof text !== "string" || !text.trim() || text.length > 4096) throw new TypeError("Use send com um texto de até 4096 caracteres.");
+                        queue({ kind: "send", text });
+                    };
+                    const menu = index => {
+                        if (!Number.isInteger(index) || index < 1 || index > 100) throw new TypeError("A primeira opção em menu é 1.");
+                        queue({ kind: "menu", index });
+                    };
+                    const flow = values => {
+                        if (!values || typeof values !== "object" || Array.isArray(values)) throw new TypeError("Use flow com um objeto de campos.");
+                        queue({ kind: "flow", values: parse(stringify(values)) });
+                    };
+                    const setvar = (name, value) => {
+                        if (typeof name !== "string" || !/^[A-Za-z_$][\w$]{0,59}$/.test(name)) throw new TypeError("Nome de variável inválido.");
+                        variables[name] = value;
+                    };
+                    const output = (function (Message, options, fields, send, menu, munu, flow, setvar, input, message, variables) {
                         "use strict";
                 """ + "\n" + source + "\n" + """
-                    })(input, message, options, variables);
+                    })(message, options, fields, send, menu, menu, flow, setvar, input, message, variables);
                     if (output !== undefined && typeof output !== "string")
                         throw new TypeError("Use return com um texto ou deixe sem retorno.");
-                    return stringify([output ?? null, variables]);
+                    return stringify([output ?? null, variables, commands]);
                 })()
                 """).AsString();
             if (result.Length > 32_768) throw new InvalidOperationException("O script excedeu o limite de dados da sessão.");
@@ -121,7 +200,9 @@ public sealed class FlowRun
             var nextVariables = parsed.RootElement[1];
             if (nextVariables.ValueKind != JsonValueKind.Object)
                 throw new InvalidOperationException("As variáveis do script precisam continuar sendo um objeto.");
-            variables = nextVariables.GetRawText();
+            var scriptCommands = parsed.RootElement[2].Deserialize<List<ScriptCommand>>(ScriptJson)!;
+            commands.AddRange(scriptCommands);
+            variables = nextVariables.Clone();
             return output;
         }
         catch (Exception ex)
@@ -138,10 +219,39 @@ public static class RuleEngine
     public const int MaxBranchesPerStage = 100;
     public const int MaxCoordinate = 100_000;
     public const int MaxReply = 4096;
+    public const int MaxScript = 24_000;
     public const int MaxMatch = 8192;
     public const int MaxName = 60;
     private static readonly ThreadLocal<Engine> RegexEngine = new(() => new Engine(options =>
         options.Constraints.RegexTimeout = TimeSpan.FromMilliseconds(50)));
+    private static readonly Regex Template = new(@"\{\{\s*(?<name>[A-Za-z_$][\w$]*)(?<path>(?:\s*\[[^\[\]\r\n]+\])*)\s*\}\}", RegexOptions.NonBacktracking);
+    private static readonly Regex Property = new(@"\[([^\[\]]+)\]", RegexOptions.NonBacktracking);
+
+    internal static string Expand(string text, JsonElement variables) => Template.Replace(text, match =>
+    {
+        if (!variables.TryGetProperty(match.Groups["name"].Value, out var value)) return "";
+        foreach (Match index in Property.Matches(match.Groups["path"].Value))
+        {
+            var property = index.Groups[1].Value.Trim();
+            if (property.Length >= 2 && property[0] is '\'' or '"' && property[0] == property[^1]) property = property[1..^1];
+            if (value.ValueKind == JsonValueKind.Object && value.TryGetProperty(property, out var next))
+                value = next;
+            else if (value.ValueKind == JsonValueKind.Array && int.TryParse(property, out var number) && number >= 0 && number < value.GetArrayLength())
+                value = value[number];
+            else return "";
+        }
+        return value.ValueKind switch
+        {
+            JsonValueKind.String => value.GetString() ?? "",
+            JsonValueKind.Null => "",
+            _ => value.GetRawText(),
+        };
+    });
+
+    internal static bool IsRegexTemplate(string text) => Template.IsMatch(text);
+
+    internal static IEnumerable<InteractiveOption> SelectableOptions(IEnumerable<InteractiveOption> options) =>
+        options.Where(option => option.Kind is "button" or "option" or "flow" or "control" or "choice");
 
     public static ReplyRule? FindMatch(IEnumerable<ReplyRule> rules, string message, bool preprocessTerms = false,
         IReadOnlyList<InteractiveOption>? options = null)
@@ -186,7 +296,7 @@ public static class RuleEngine
     public static bool IsComplete(ReplyRule rule) =>
         CanRunAction(rule) &&
         (rule.Operator == RuleOperator.Any ||
-         (!string.IsNullOrWhiteSpace(rule.Match) && (rule.Operator != RuleOperator.Regex || IsValidRegex(rule.Match))));
+         (!string.IsNullOrWhiteSpace(rule.Match) && (rule.Operator != RuleOperator.Regex || IsRegexTemplate(rule.Match) || IsValidRegex(rule.Match))));
 
     private static bool CanRunAction(ReplyRule rule) => rule.Action == ReplyAction.None || !string.IsNullOrWhiteSpace(rule.Reply) ||
         (rule.Action == ReplyAction.Text && rule.NextStageId is not null);
@@ -194,16 +304,27 @@ public static class RuleEngine
     private static bool HasControls(ReplyRule rule, IReadOnlyList<InteractiveOption> options) => rule.Action switch
     {
         ReplyAction.QuickReply => options.Any(option => option.Kind == "button" && SameLabel(option.Label, rule.Reply)),
-        ReplyAction.MenuItem => options.Any(option => MenuTrigger(rule, option)),
+        ReplyAction.MenuItem => options.Any(option => MenuTrigger(rule.Value, option) ||
+            option.Kind == "option" && SameLabel(option.Label, rule.Reply)),
         ReplyAction.OpenFlow => options.Any(option => option.Kind == "flow" && SameLabel(option.Label, rule.Reply)),
         ReplyAction.FlowButton => options.Any(option => option.Kind is "control" or "choice" && SameLabel(option.Label, rule.Reply)),
         ReplyAction.FlowField => options.Any(option => option.Kind == "field" && SameLabel(option.Label, rule.Reply)),
+        ReplyAction.SelectOption => options.Any(option => option.Kind == "menu") || ResolveOption(options, rule.Reply) is not null,
         _ => true,
     };
 
-    internal static bool MenuTrigger(ReplyRule rule, InteractiveOption option) => string.IsNullOrWhiteSpace(rule.Value)
+    internal static InteractiveOption? ResolveOption(IEnumerable<InteractiveOption> options, string target)
+    {
+        var items = SelectableOptions(options).ToArray();
+        if (int.TryParse(target, NumberStyles.Integer, CultureInfo.InvariantCulture, out var index))
+            return index > 0 && index <= items.Length ? items[index - 1] : null;
+        var matches = items.Where(option => SameLabel(option.Label, target)).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0] : null;
+    }
+
+    internal static bool MenuTrigger(string trigger, InteractiveOption option) => string.IsNullOrWhiteSpace(trigger)
         ? option.Kind == "menu"
-        : option.Kind is "menu" or "button" && SameLabel(option.Label, rule.Value);
+        : option.Kind is "menu" or "button" && SameLabel(option.Label, trigger);
 
     internal static bool SameLabel(string left, string right) => Fold(left) == Fold(right);
 
@@ -217,6 +338,7 @@ public static class RuleEngine
         ReplyAction.FlowField => $"Preencher · {rule.Reply}",
         ReplyAction.None => "Não enviar nada",
         ReplyAction.Script => "Executar JavaScript",
+        ReplyAction.SelectOption => $"Selecionar opção · {rule.Reply}",
         _ => rule.Reply,
     };
 
@@ -287,7 +409,7 @@ public static class FlowFormat
             upgraded.Stages[0].Branches.AddRange(flow.Rules);
             flow = upgraded;
         }
-        if (flow?.Version != 2 || flow.Stages is null || flow.Stages.Count is < 1 or > RuleEngine.MaxStages)
+        if (flow?.Version is not (2 or 3) || flow.Stages is null || flow.Stages.Count is < 1 or > RuleEngine.MaxStages)
             throw new InvalidDataException("Selecione um fluxo WhatsBrowser válido.");
         if (flow.Opening is { } opening &&
             (opening.Text is null || opening.Text.Length > RuleEngine.MaxReply ||
@@ -299,21 +421,25 @@ public static class FlowFormat
         {
             if (stage is null || stage.Id == Guid.Empty || !ids.Add(stage.Id) || string.IsNullOrWhiteSpace(stage.Name) ||
                 stage.Name.Length > RuleEngine.MaxName || Math.Abs((long)stage.X) > RuleEngine.MaxCoordinate ||
-                Math.Abs((long)stage.Y) > RuleEngine.MaxCoordinate || stage.Branches is null || stage.Branches.Count > RuleEngine.MaxBranchesPerStage)
+                Math.Abs((long)stage.Y) > RuleEngine.MaxCoordinate || stage.Branches is null || stage.Branches.Count > RuleEngine.MaxBranchesPerStage ||
+                stage.PreScript is null || stage.PreScript.Length > RuleEngine.MaxScript || stage.FullScript?.Length > RuleEngine.MaxScript ||
+                !Enum.IsDefined(stage.InputSide) || !Enum.IsDefined(stage.FullScriptOutputSide))
                 throw new InvalidDataException("O fluxo contém uma entrada inválida.");
             branchCount += stage.Branches.Count;
         }
         if (!ids.Contains(flow.StartStageId) || branchCount > RuleEngine.MaxBranches)
             throw new InvalidDataException("O fluxo excede os limites ou falta a entrada inicial.");
+        if (flow.Stages.Any(stage => stage.FullScriptTarget is { } target && !ids.Contains(target)))
+            throw new InvalidDataException("O destino de um script completo não existe no fluxo.");
         foreach (var rule in flow.Stages.SelectMany(stage => stage.Branches))
         {
             if (rule is null || rule.Name is null || rule.Match is null || rule.Reply is null || rule.Value is null ||
-                !Enum.IsDefined(rule.Operator) || !Enum.IsDefined(rule.Action) || rule.Name.Length > RuleEngine.MaxName ||
+                !Enum.IsDefined(rule.Operator) || !Enum.IsDefined(rule.Action) || !Enum.IsDefined(rule.OutputSide) || rule.Name.Length > RuleEngine.MaxName ||
                 rule.Match.Length > RuleEngine.MaxMatch || rule.Reply.Length > RuleEngine.MaxReply || rule.Value.Length > RuleEngine.MaxReply ||
                 (rule.NextStageId is { } target && !ids.Contains(target)))
                 throw new InvalidDataException("O fluxo contém uma condição ou ligação inválida.");
         }
-        return flow;
+        return flow with { Version = 3 };
     }
 
     public static void Save(string path, ReplyFlow flow) => LocalJson.Write(path, flow);

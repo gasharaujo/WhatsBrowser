@@ -19,36 +19,39 @@ Para reproduzir o executável autônomo e o instalador, instale o WiX 6.0.2 com 
 
 1. Abra o app. Se aparecer o QR Code, vincule a sessão em **Aparelhos conectados** no WhatsApp do celular.
 2. Abra a conversa desejada no painel do WhatsApp Web e vá para a mensagem mais recente.
-3. Na aba **Fluxos**, escolha um fluxo ou clique em **+ Fluxo**. A entrada inicial abre o canvas. Na entrada selecionada, use **+ Saída** para configurar uma condição, uma resposta e a próxima entrada.
+3. Na aba **Fluxos**, escolha um fluxo ou clique em **+ Fluxo**. Selecione um bloco no canvas e use **+ Saída** nas propriedades para configurar condição, ação e destino.
 4. Clique em **Salvar** para manter o fluxo entre sessões.
 5. Para aplicar a regra à última mensagem recebida, clique em **Preparar resposta**. O texto aparece no campo do WhatsApp para revisão e envio.
-6. Para responder a novas mensagens da conversa aberta, clique em **Ativar automático** e confirme a conversa no diálogo. Se o quick reply ou o menu já estiver na conversa, marque **Processar também a última mensagem interativa recebida**. A barra inferior mostra a entrada em que o fluxo está aguardando. Clique em **Pausar automático** quando terminar.
+6. Para responder a novas mensagens da conversa aberta, clique em **Ativar automático**. Se o diálogo de ativação aparecer e o quick reply ou menu já estiver na conversa, marque **Processar também a última mensagem interativa recebida**. Clique em **Pausar automático** quando terminar.
 
 O aplicativo pausa o automático se você trocar a conversa ou alterar as regras. Ao navegar pelo histórico, volte ao fim da conversa para retomar o acompanhamento. Se o campo já contiver um rascunho, ele é preservado. A leitura e o envio usam a conversa aberta no WhatsApp Web.
 
 ### Enviar a primeira mensagem
 
-Em **Fluxos → Mensagem inicial…**, configure o texto, marque a opção de envio e aplique. Clique em **Salvar** para manter a configuração. Na conversa aberta, clique em **Ativar automático** e escolha **Enviar e ativar** para mandar a mensagem inicial uma vez. O fluxo então aguarda a primeira resposta na entrada inicial. Escolha **Só ativar** para retomar a conversa sem repetir a mensagem. **Testar** mostra o envio inicial antes das interações digitadas.
+Em **Fluxos → Mensagem inicial…**, configure o texto e clique em **Aplicar**. Marque **Enviar ao iniciar a automação, sem confirmação** para enviar assim que clicar em **Ativar automático** na conversa aberta. Com a opção desmarcada, o diálogo permite enviar a mensagem ou só ativar. Clique em **Salvar** para manter a configuração do fluxo.
 
 ### Canvas de várias interações
 
-Crie várias saídas numa entrada e use **↑** e **↓** para definir a ordem. Para cada mensagem, a primeira condição que corresponder é aplicada. Em **Próxima**, escolha uma entrada existente, clique em **+ Próxima entrada** ou ligue a saída clicando no ponto da direita e depois na entrada de destino. Marque **Avançar sem esperar nova mensagem** no bloco para passar a mesma entrada ao próximo. As ações de formulário aguardam a atualização da tela. **Finalizar e voltar ao início** encerra o caminho atual. Uma mensagem sem condição correspondente mantém a entrada atual.
+Cada bloco com regras aceita várias saídas. Use **↑** e **↓** para ordenar e definir qual condição tem prioridade. As ações disponíveis são **Enviar texto**, **Selecionar opção** e **Não enviar**. A seleção aceita o rótulo ou o número exibido na ordem do WhatsApp, começando em **1**.
 
-Use a ação **Não enviar nada** para executar só a transição da saída. Combine com **Qualquer mensagem** para encaminhar a entrada ao próximo bloco sem filtro.
+Clique em um conector de saída e depois no bloco de destino para ligar os dois. Por padrão, o bloco recebe conexões pelo topo e envia pela parte inferior. Clique com o botão direito no conector para colocá-lo em qualquer face. Você também pode selecionar o **Destino** nas propriedades.
 
-Arraste os títulos para mover os blocos e o fundo para navegar. Use a roda para alterar o zoom e **Enquadrar** para ver o conjunto. **Testar** aceita uma mensagem por linha e mostra a saída, a resposta e a próxima entrada de cada interação. Você pode executar lotes sucessivos no mesmo teste.
+**Esperar entrada** define se o bloco de destino aguarda uma nova mensagem ou a próxima tela de formulário. Desmarque a opção para usar a entrada atual ao chegar ao bloco. Se o bloco inicial estiver desmarcado, ele roda ao iniciar a automação. **Finalizar e voltar ao início** encerra o caminho atual.
+
+Arraste os títulos para mover os blocos e o fundo para navegar. Use a roda para alterar o zoom, **Enquadrar** para ver o conjunto e **Propriedades** para recolher o painel. **Testar** aceita uma mensagem por linha e mostra as ações que seriam executadas.
 
 ### Scripts no canvas
 
-Escolha **Executar JavaScript** numa saída. O script roda localmente com acesso a `input` (entrada avaliada), `message` (texto original), `options` (lista com `id`, `kind` e `label`) e `variables` (dados mantidos durante a execução do fluxo). A próxima ativação começa com variáveis vazias.
+**Script pré-saída** roda antes de avaliar as condições. **Script completo** usa o JavaScript do bloco e uma única ligação para o próximo bloco. Desative o script completo para voltar às saídas configuradas no bloco. Os fluxos da versão anterior continuam disponíveis.
 
-```js
-const pedido = input.match(/pedido\s+(\d+)/i);
-variables.numero = pedido?.[1] ?? "";
-return variables.numero;
-```
+O script recebe `Message` com o texto original, `options` com pares `[rótulo, descrição]` ou listas `[rótulo]` e `fields` com os nomes e tipos dos campos da tela atual. Os nomes vêm dos controles exibidos no WhatsApp.
 
-Com **Avançar sem esperar nova mensagem**, o texto de `return` vira a entrada das próximas condições. No exemplo, o próximo bloco pode testar uma regex para o número do pedido. Sem `return`, a entrada é preservada. O script usa dados locais com limites de execução e a própria ação não envia mensagem.
+- `send("texto")` envia uma mensagem na conversa da automação.
+- `menu(1)` ou `munu(1)` seleciona a primeira opção do quick reply ou da lista.
+- `flow({Nome: "Ana"})` preenche o campo e usa o botão de avanço ou envio quando ele pode ser identificado.
+- `setvar("pedido", {cliente: {nome: "Ana"}})` disponibiliza `{{pedido[cliente][nome]}}` no texto, nas condições e na seleção de opção. As variáveis duram até o fim da execução.
+
+O JavaScript também pode usar `input` para ler o texto tratado. Ao retornar um texto com `return`, ele vira a entrada das condições no script pré-saída ou do próximo bloco que reutilizar a entrada.
 
 ### Regex e normalização
 
@@ -72,7 +75,7 @@ Na aba **Respostas prontas**, **Salvar resposta** sempre cria uma entrada. Para 
 
 Na aba **Interações**, clique em **Ler conversa** para ver o texto e os controles da última mensagem recebida. Selecione uma resposta rápida, abra um menu para escolher um item ou abra um formulário do WhatsApp Flow. A lista acompanha os controles de cada tela. Para preencher um campo, selecione-o, digite o valor e clique em **Preencher**.
 
-No canvas, escolha uma **Ação** para cada saída. Use **Quick reply**, **Selecionar item do menu**, **Abrir WhatsApp Flow**, **Usar controle do formulário** ou **Preencher campo do formulário**. Informe o rótulo exibido pelo WhatsApp e o valor nos passos de preenchimento. A condição **Opção disponível** permite avaliar o rótulo. Quando o fluxo do canvas abre um formulário, use a próxima entrada para reagir à tela exibida. Para um menu, informe o rótulo do item a selecionar. O campo opcional **Abre menu** identifica o botão exato que abre a lista.
+No canvas, **Selecionar opção** aceita número ou rótulo em quick replies, menus e formulários. A condição **Opção disponível** avalia o rótulo exibido. Para preencher formulários, use `flow({...})` no script de um bloco.
 
 As ações dependem dos controles exibidos pelo WhatsApp Web. Quando um formulário abre em um quadro isolado, complete-o diretamente no painel do WhatsApp Web.
 

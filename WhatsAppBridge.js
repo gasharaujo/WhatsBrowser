@@ -17,7 +17,7 @@
     const activeDialogs = () => [...document.querySelectorAll(dialogSelectors)].filter(visible);
     const activeInteraction = state.interaction;
     const formOverlay = activeInteraction?.mode === 'flow' && activeInteraction.panel?.isConnected &&
-        (request.action.startsWith('interaction-') || request.action === 'watch-poll') &&
+        (request.action.startsWith('interaction-') || request.action === 'watch-poll' || request.action === 'watch-consume-flow') &&
         (visible(activeInteraction.root) || activeDialogs().some((root) => !activeInteraction.previousDialogs?.has(root)));
     const main = first(document, ['#main', '[data-testid="conversation-panel-wrapper"]', '[data-testid="conversation-panel"]']) ||
         (formOverlay ? activeInteraction.panel : null);
@@ -265,7 +265,7 @@
                     ? 'menu' : 'button';
             if (kind === 'button' && !node.matches('button, [role="button"], [data-testid*="quick-reply" i], [data-testid*="reply-button" i], [data-testid*="interactive-button" i]'))
                 continue;
-            options.push({ node, kind, label });
+            options.push({ node, kind, ...optionDetails(node) });
         }
         return options.slice(0, 24);
     }
@@ -281,6 +281,22 @@
             [...(node.labels || [])].map(labelOf).filter(Boolean).join(' ') || node.placeholder || node.name).slice(0, 250);
     }
 
+    function optionDetails(node, menuItem = false) {
+        const description = node.querySelector('[data-testid*="description" i], [data-testid*="subtitle" i], [data-testid*="secondary" i]');
+        const referenced = node.getAttribute('aria-describedby')?.split(/\s+/).map(id => document.getElementById(id))
+            .filter(Boolean).map(labelOf).filter(Boolean).join(' ');
+        let detail = description && labelOf(description) || referenced;
+        const title = node.querySelector('[data-testid*="row-title" i], [data-testid*="list-title" i], [data-testid*="option-title" i]');
+        const fullLabel = labelOf(node);
+        let label = title ? labelOf(title) : detail && fullLabel.endsWith(detail) ? fullLabel.slice(0, -detail.length).trim() : fullLabel;
+        if (menuItem && !detail && !title && fullLabel.includes('\n')) {
+            const [first, ...rest] = fullLabel.split('\n');
+            label = clean(first);
+            detail = clean(rest.join('\n'));
+        }
+        return { label, description: detail || undefined };
+    }
+
     function screenOptions(root, mode) {
         const list = [];
         const knownMenuItems = menuRows;
@@ -289,26 +305,33 @@
             const tag = node.tagName;
             if (mode === 'flow' && tag === 'SELECT') {
                 for (const option of node.options) {
-                    if (!option.disabled && option.value !== '') list.push({ node, kind: 'choice', label: clean(option.label), option });
+                    if (!option.disabled && option.value !== '') list.push({ node, kind: 'choice', label: clean(option.label), option,
+                        field: fieldLabel(node), fieldType: 'select', fieldValue: option.value });
                 }
                 continue;
             }
             const standardField = tag === 'TEXTAREA' || tag === 'INPUT' && ['text', 'email', 'tel', 'number', 'date', 'time', 'url', 'search'].includes(node.type);
             if (standardField && mode === 'flow' && !node.readOnly) {
                 const label = fieldLabel(node);
-                if (label) list.push({ node, kind: 'field', label });
+                if (label) list.push({ node, kind: 'field', label, field: label, fieldType: tag === 'TEXTAREA' ? 'textarea' : node.type });
                 continue;
             }
-            const label = node.matches('input') ? fieldLabel(node) :
-                labelOf(node.querySelector('[data-testid*="row-title"], [data-testid*="list-title"]') || node);
+            const details = node.matches('input') ? { label: fieldLabel(node) } : optionDetails(node, mode === 'menu' && node.matches(knownMenuItems));
+            const { label } = details;
             if (!label || /^(?:fechar|close|cancelar|cancel|voltar|back|×)$/i.test(label)) continue;
             if (mode === 'menu') {
                 if (/^(?:enviar(?: resposta| seleção)?|send(?: reply| selection)?|confirmar|confirm|selecionar|select)$/i.test(label) && !node.matches(knownMenuItems))
                     list.push({ node, kind: 'confirm', label });
                 else if (node.matches(knownMenuItems) || node.matches(controls))
-                    list.push({ node, kind: 'option', label });
+                    list.push({ node, kind: 'option', ...details });
             } else if (node.matches(controls) || node.matches('input[type="radio"], input[type="checkbox"]')) {
-                list.push({ node, kind: 'control', label });
+                const type = node.matches('input[type="radio"], [role="radio"]') ? 'radio' :
+                    node.matches('input[type="checkbox"], [role="checkbox"]') ? 'checkbox' : null;
+                const group = node.closest('fieldset, [role="radiogroup"], [role="group"]');
+                const legend = group?.querySelector('legend');
+                const field = type === 'radio' ? legend && labelOf(legend) || group && fieldLabel(group) || node.name || label : label;
+                list.push({ node, kind: 'control', ...details, field: type ? field : undefined,
+                    fieldType: type || undefined, fieldValue: node.value === 'on' ? undefined : node.value });
             }
         }
         return list.filter((item) => item.label).slice(0, 100);
@@ -320,8 +343,8 @@
         const titleNode = ui.root?.querySelector('h1, h2, h3, [role="heading"], [data-testid*="screen-title"]');
         const name = ui.root ? clean(titleNode?.innerText || ui.root.getAttribute('aria-label')) || (ui.mode === 'flow' ? 'WhatsApp Flow' : 'Menu do WhatsApp') :
             title || 'Conversa aberta';
-        const options = items.map(({ kind, label }, index) => ({ id: String(index), kind, label }));
-        const signature = JSON.stringify([ui.mode, name, options.map(({ kind, label }) => [kind, label])]);
+        const options = items.map((item, index) => optionResult(item, index));
+        const signature = JSON.stringify([ui.mode, name, options]);
         return { items, interaction: { token: ui.token, kind: ui.mode, title: name, options, signature, text: ui.root ? '' : row?.text ?? '' } };
     }
 
@@ -358,9 +381,11 @@
         return true;
     }
 
+    const optionResult = ({ kind, label, description, field, fieldType, fieldValue }, index) =>
+        ({ id: String(index), kind, label, description, field, fieldType, fieldValue });
     const incoming = (row) => row ? {
         id: row.id, text: row.text.slice(0, 8192),
-        options: row.options.map(({ kind, label }, index) => ({ id: String(index), kind, label })),
+        options: row.options.map(optionResult),
     } : null;
     const current = () => ({ state: 'ready', title, latest: incoming(rows.findLast((row) => row.incoming)) });
     const displayed = () => clean(editor.innerText || editor.textContent);
@@ -410,6 +435,13 @@
         if (key) Object.assign(watch, { key, anchor });
         return current();
     }
+    if (request.action === 'watch-consume-flow') {
+        const watch = state.watch, ui = state.interaction;
+        if (watch?.token !== request.token || ui?.watch !== request.token || !sameChat(watch) || ui.mode !== 'flow' || !visible(ui.root))
+            return { state: 'interaction-none' };
+        if (interactionView(ui).interaction.signature === request.signature) watch.flowScreen = request.signature;
+        return { state: 'ready' };
+    }
     if (request.action === 'watch-poll') {
         const watch = state.watch;
         if (watch?.token !== request.token || !sameChat(watch)) return { state: 'chat-changed' };
@@ -454,7 +486,7 @@
                     if (now - candidate.firstSeen > 5000) watch.candidates.delete(id);
                     continue;
                 }
-                const signature = JSON.stringify([row.text, row.options.map(({ kind, label }) => [kind, label])]);
+                const signature = JSON.stringify([row.text, row.options.map(optionResult)]);
                 if (signature !== candidate.signature) {
                     candidate.signature = signature;
                     fresh.push(incoming(row));
@@ -497,6 +529,22 @@
             return showInteraction(ui);
         }
         if (!ui || ui.token !== request.token || !sameChat(ui)) return { state: 'chat-changed' };
+
+        if (request.action === 'interaction-dismiss') {
+            if (ui.mode !== 'menu') return { state: 'interaction-none' };
+            if (!visible(ui.root)) {
+                delete state.interaction;
+                return { state: 'interaction-complete' };
+            }
+            if (!ui.dismissed) {
+                const close = [...ui.root.querySelectorAll('button, [role="button"]')].find((node) =>
+                    enabled(node) && /^(?:fechar|close|voltar|back|cancelar|cancel|×)$/i.test(labelOf(node)));
+                ui.dismissed = true;
+                if (close) close.click();
+                else return { state: 'interaction-escape' };
+            }
+            return { state: 'interaction-dispatched' };
+        }
 
         if (request.action === 'interaction-status') {
             if (ui.opening) {
@@ -571,6 +619,12 @@
             if (changed && ui.watch && state.watch?.token === ui.watch) state.watch.flowScreen = null;
             return showInteraction(ui, 'interaction-filled');
         }
+        if (ui.mode === 'flow' && control.fieldType === 'checkbox' && ['true', 'false'].includes(request.value)) {
+            const desired = request.value === 'true';
+            if (pickedState(control.node) === desired) return showInteraction(ui, 'interaction-filled');
+        }
+        if (ui.mode === 'flow' && control.fieldType === 'radio' && pickedState(control.node) === true)
+            return showInteraction(ui, 'interaction-filled');
         if (control.kind === 'menu' || control.kind === 'flow' || request.asMenu && control.kind === 'button') {
             ui.mode = control.kind === 'flow' ? 'flow' : 'menu';
             ui.previousDialogs = new Set(activeDialogs());

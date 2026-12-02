@@ -17,6 +17,7 @@ internal sealed class FlowTester : Form
     private readonly Button runButton = Ui.Button("Executar mensagens", primary: true);
     private readonly ReplyFlow flow;
     private FlowRun run;
+    private bool pendingStart;
 
     public FlowTester(ReplyFlow flow)
     {
@@ -45,7 +46,7 @@ internal sealed class FlowTester : Form
         runButton.Click += async (_, _) =>
         {
             var messages = input.Lines.Where(line => !string.IsNullOrWhiteSpace(line)).ToArray();
-            if (messages.Length == 0) return;
+            if (messages.Length == 0 && !pendingStart) return;
             if (messages.Length > 10_000)
             {
                 status.Text = "Envie até 10.000 mensagens por lote.";
@@ -56,11 +57,18 @@ internal sealed class FlowTester : Form
             input.ReadOnly = true;
             try
             {
-                var steps = await Task.Run(() => messages.SelectMany(message => current.ProcessMessage(message)).ToArray());
+                var batch = pendingStart ? messages.Prepend("") : messages;
+                pendingStart = false;
+                var steps = await Task.Run(() => batch.SelectMany(message => current.ProcessMessage(message)).ToArray());
                 if (IsDisposed) return;
                 foreach (var step in steps)
+                {
+                    var outputs = step.Commands.Select(command => command.Display).ToList();
+                    if (step.Branch is { } branch && (branch.Action != ReplyAction.None || outputs.Count == 0))
+                        outputs.Add(step.ScriptOutput ?? RuleEngine.OutputLabel(branch));
                     results.Rows.Add(step.Input, step.Stage.Name, step.Branch is null ? "Sem condição correspondente" : RuleEditor.BranchLabel(step.Branch),
-                        step.Branch is { } branch ? step.ScriptOutput ?? RuleEngine.OutputLabel(branch) : "", step.Next.Name);
+                        string.Join(" · ", outputs), step.Next.Name);
+                }
                 input.Clear();
                 if (results.Rows.Count > 0) results.FirstDisplayedScrollingRowIndex = results.Rows.Count - 1;
                 UpdateStatus();
@@ -88,6 +96,7 @@ internal sealed class FlowTester : Form
 
     private void ShowStart()
     {
+        pendingStart = run.StartsImmediately;
         if (run.OpeningMessage is { } opening)
             results.Rows.Add("", "Início", "Mensagem inicial", opening, run.Current.Name);
         UpdateStatus();

@@ -26,8 +26,8 @@ internal static class Ui
 internal sealed class RuleEditor : UserControl
 {
     internal static readonly string[] OperatorNames = ["Contém", "É igual a", "Começa com", "Termina com", "Qualquer mensagem", "Regex", "Opção disponível"];
-    private static readonly string[] ActionNames = ["Enviar texto", "Quick reply", "Selecionar item do menu", "Abrir WhatsApp Flow",
-        "Usar controle do formulário", "Preencher campo do formulário", "Não enviar nada", "Executar JavaScript"];
+    private static readonly ReplyAction[] Actions = [ReplyAction.Text, ReplyAction.SelectOption, ReplyAction.None];
+    private static readonly string[] ActionNames = ["Enviar texto", "Selecionar opção", "Não enviar"];
     private readonly string directory;
     private readonly ComboBox flowPicker = Picker("Fluxo selecionado");
     private readonly ComboBox stagePicker = Picker("Entrada selecionada");
@@ -36,7 +36,13 @@ internal sealed class RuleEditor : UserControl
     private readonly ComboBox op = Picker("Tipo de condição");
     private readonly ComboBox action = Picker("Ação da saída");
     private readonly CheckBox normalize = new() { Text = "Normalizar entrada", AutoSize = true, Margin = new Padding(3, 9, 3, 6) };
-    private readonly CheckBox continueInput = new() { Text = "Avançar sem esperar nova mensagem", Dock = DockStyle.Fill };
+    private readonly CheckBox waitForInput = new() { Text = "Esperar entrada", AutoSize = true, Margin = new Padding(4, 8, 10, 0) };
+    private readonly Button preScript = Ui.Button("Script pré-saída");
+    private readonly Button fullScript = Ui.Button("Script completo");
+    private readonly Button addBranch = Ui.Button("+ Saída");
+    private readonly RowStyle inspectorHeight = new(SizeType.Absolute, 311);
+    private TableLayoutPanel inspector = null!;
+    private bool showInspector = true;
     private readonly Label openingStatus = new() { AutoSize = true, ForeColor = Ui.Muted, Margin = new Padding(4, 10, 12, 4) };
     private readonly FlowCanvas canvas = new() { Dock = DockStyle.Fill };
     private readonly TextBox name = Field("Nome da entrada", RuleEngine.MaxName);
@@ -51,7 +57,7 @@ internal sealed class RuleEditor : UserControl
         ScrollBars = ScrollBars.Vertical, AcceptsReturn = true, AccessibleName = "Resposta do caminho",
     };
     private readonly Label note = new() { Dock = DockStyle.Fill, ForeColor = Ui.Muted, AutoEllipsis = true };
-    private readonly Button newTarget = Ui.Button("+ Próxima entrada");
+    private readonly Button newTarget = Ui.Button("+ Bloco");
     private readonly Button deleteBranch = Ui.Button("Excluir saída");
     private readonly Button up = Ui.Button("↑");
     private readonly Button down = Ui.Button("↓");
@@ -79,7 +85,7 @@ internal sealed class RuleEditor : UserControl
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 326));
+        layout.RowStyles.Add(inspectorHeight);
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 25));
         layout.Controls.Add(BuildFlowBar(), 0, 0);
         var settings = Row(ActionButton("Mensagem inicial…", EditOpeningMessage), openingStatus, normalize);
@@ -87,7 +93,8 @@ internal sealed class RuleEditor : UserControl
         layout.Controls.Add(settings, 0, 1);
         layout.Controls.Add(BuildCanvasBar(), 0, 2);
         layout.Controls.Add(canvas, 0, 3);
-        layout.Controls.Add(BuildInspector(), 0, 4);
+        inspector = BuildInspector();
+        layout.Controls.Add(inspector, 0, 4);
         note.Padding = new Padding(9, 2, 0, 0);
         layout.Controls.Add(note, 0, 5);
         Controls.Add(layout);
@@ -103,7 +110,7 @@ internal sealed class RuleEditor : UserControl
             if (stagePicker.SelectedItem is FlowStage stage) SelectStage(stage.Id, locate: true);
         };
         branchPicker.SelectionChangeCommitted += (_, _) => SelectBranch(branchPicker.SelectedIndex);
-        nextPicker.SelectionChangeCommitted += (_, _) => UpdateBranch();
+        nextPicker.SelectionChangeCommitted += (_, _) => SetTarget();
         op.SelectionChangeCommitted += (_, _) => UpdateBranch();
         action.SelectionChangeCommitted += (_, _) => UpdateBranch();
         branchName.TextChanged += (_, _) => UpdateBranch();
@@ -118,12 +125,15 @@ internal sealed class RuleEditor : UserControl
             MarkDirty(affectsRules: false);
         };
         name.Leave += (_, _) => { if (!updating) RefreshStagePickers(); };
-        continueInput.CheckedChanged += (_, _) =>
+        waitForInput.CheckedChanged += (_, _) =>
         {
             if (updating) return;
-            UpdateStage(Active with { ContinueWithSameInput = continueInput.Checked });
+            UpdateStage(Active with { WaitForInput = waitForInput.Checked });
             MarkDirty();
         };
+        preScript.Click += (_, _) => EditScript(false);
+        fullScript.Click += (_, _) => EditScript(true);
+        addBranch.Click += (_, _) => AddBranch();
         normalize.CheckedChanged += (_, _) =>
         {
             if (updating) return;
@@ -140,10 +150,14 @@ internal sealed class RuleEditor : UserControl
         canvas.ConnectRequested += (source, index, target) =>
         {
             var stage = flow.Stages.First(item => item.Id == source);
-            stage.Branches[index] = stage.Branches[index] with { NextStageId = target };
+            if (index == FlowCanvas.FullOutput) UpdateStage(stage with { FullScriptTarget = target });
+            else stage.Branches[index] = stage.Branches[index] with { NextStageId = target };
             SelectStage(source, index);
             MarkDirty();
         };
+        canvas.WaitToggled += id => { SelectStage(id); waitForInput.Checked = !waitForInput.Checked; };
+        canvas.ScriptRequested += (id, full) => { SelectStage(id); EditScript(full); };
+        canvas.PortMoved += MovePort;
     }
 
     private static ComboBox Picker(string name) => new()
@@ -203,7 +217,12 @@ internal sealed class RuleEditor : UserControl
     }
 
     private void RefreshOpeningStatus() =>
-        openingStatus.Text = flow.Opening is { Enabled: true } ? "Configurada" : "Desativada";
+        openingStatus.Text = flow.Opening switch
+        {
+            { Enabled: true, SendWithoutConfirmation: true } => "Envio direto",
+            { Enabled: true } => "Configurada",
+            _ => "Desativada",
+        };
 
     private Control BuildCanvasBar()
     {
@@ -225,16 +244,18 @@ internal sealed class RuleEditor : UserControl
             actions.Show(more, 0, more.Height);
         };
         more.Disposed += (_, _) => actions.Dispose();
-        return PickerRow(stagePicker, Row(ActionButton("+ Entrada", () => AddStage(false)), fit, more));
+        var properties = Ui.Button("Propriedades");
+        properties.Click += (_, _) => { showInspector = !showInspector; LayoutInspector(); };
+        return PickerRow(stagePicker, Row(ActionButton("+ Bloco", () => AddStage(false)), fit, properties, more));
     }
 
-    private Control BuildInspector()
+    private TableLayoutPanel BuildInspector()
     {
         var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 9, Padding = new Padding(8, 4, 8, 1), Margin = Padding.Empty };
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 77));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        foreach (var height in new[] { 30, 30, 40, 29, 31, 30 }) fields.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+        foreach (var height in new[] { 30, 38, 40, 29, 31, 30 }) fields.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
         fields.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
         fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
@@ -251,10 +272,11 @@ internal sealed class RuleEditor : UserControl
         down.Click += (_, _) => MoveBranch(1);
         deleteBranch.Click += (_, _) => RemoveBranch();
         newTarget.Click += (_, _) => AddStage(true);
-        RowField(0, "Entrada", name);
-        fields.Controls.Add(continueInput, 1, 1);
-        fields.SetColumnSpan(continueInput, 2);
-        RowField(2, "Saídas", branchPicker, Row(ActionButton("+ Saída", AddBranch), up, down, deleteBranch));
+        RowField(0, "Bloco", name);
+        var stageSettings = Row(waitForInput, preScript, fullScript);
+        fields.Controls.Add(stageSettings, 0, 1);
+        fields.SetColumnSpan(stageSettings, 3);
+        RowField(2, "Saídas", branchPicker, Row(addBranch, up, down, deleteBranch));
         RowField(3, "Título", branchName, op);
         RowField(4, "Condição", match);
         RowField(5, "Ação", action);
@@ -264,7 +286,7 @@ internal sealed class RuleEditor : UserControl
         fields.Controls.Add(valueLabel, 0, 7);
         fields.Controls.Add(fieldValue, 1, 7);
         fields.SetColumnSpan(fieldValue, 2);
-        RowField(8, "Próxima", nextPicker, Row(newTarget));
+        RowField(8, "Destino", nextPicker, Row(newTarget));
         return fields;
     }
 
@@ -277,10 +299,61 @@ internal sealed class RuleEditor : UserControl
         nextPicker.Items.Clear();
         nextPicker.Items.Add(new Target(null, "Finalizar e voltar ao início"));
         foreach (var stage in flow.Stages) nextPicker.Items.Add(new Target(stage.Id, stage.Name));
-        nextPicker.SelectedIndex = branch?.NextStageId is { } next ? flow.Stages.FindIndex(stage => stage.Id == next) + 1 : 0;
+        var target = Active.FullScript is not null ? Active.FullScriptTarget : branch?.NextStageId;
+        nextPicker.SelectedIndex = target is { } next ? flow.Stages.FindIndex(stage => stage.Id == next) + 1 : 0;
     }
 
     private void Present() => canvas.Present(flow, selected, branchIndex);
+
+    private void LayoutInspector()
+    {
+        var full = Active.FullScript is not null;
+        var empty = Active.Branches.Count == 0;
+        inspector.SuspendLayout();
+        inspector.Visible = showInspector;
+        inspectorHeight.Height = !showInspector ? 0 : full || empty ? 116 : 311;
+        for (var row = 2; row <= 8; row++)
+        {
+            var visible = row == 2 ? !full : row == 8 ? full || !empty : !full && !empty;
+            foreach (Control control in inspector.Controls)
+                if (inspector.GetRow(control) == row) control.Visible = visible;
+            var height = row switch { 2 => 40, 3 => 29, 4 => 31, 5 or 7 => 30, 8 => 38, _ => 100 };
+            inspector.RowStyles[row].SizeType = visible && row == 6 ? SizeType.Percent : SizeType.Absolute;
+            inspector.RowStyles[row].Height = visible ? height : 0;
+        }
+        if (!full) UpdateRuleFields(branchIndex < 0 ? null : Active.Branches[branchIndex]);
+        fullScript.BackColor = full ? Color.FromArgb(228, 244, 234) : Color.White;
+        preScript.BackColor = Active.PreScript.Length > 0 ? Color.FromArgb(228, 244, 234) : Color.White;
+        inspector.ResumeLayout();
+    }
+
+    private void EditScript(bool full)
+    {
+        using var dialog = new FlowScriptDialog(Active, full);
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        var script = dialog.Script(full);
+        UpdateStage(full ? Active with { FullScript = script } : Active with { PreScript = script ?? "" });
+        MarkDirty();
+        SelectBranch(branchIndex);
+    }
+
+    private void SetTarget()
+    {
+        if (updating) return;
+        if (Active.FullScript is null) { UpdateBranch(); return; }
+        UpdateStage(Active with { FullScriptTarget = (nextPicker.SelectedItem as Target)?.Id });
+        MarkDirty();
+    }
+
+    private void MovePort(Guid id, int index, PortSide side)
+    {
+        var stage = flow.Stages.First(item => item.Id == id);
+        if (index == FlowCanvas.InputPort) UpdateStage(stage with { InputSide = side });
+        else if (index == FlowCanvas.FullOutput) UpdateStage(stage with { FullScriptOutputSide = side });
+        else stage.Branches[index] = stage.Branches[index] with { OutputSide = side };
+        MarkDirty(affectsRules: false);
+        Present();
+    }
 
     private void SelectStage(Guid id, int index = 0, bool locate = false)
     {
@@ -288,7 +361,7 @@ internal sealed class RuleEditor : UserControl
         canvas.CancelConnection();
         updating = true;
         name.Text = Active.Name;
-        continueInput.Checked = Active.ContinueWithSameInput;
+        waitForInput.Checked = FlowCanvas.Waits(flow, Active);
         normalize.Checked = flow.NormalizeInput;
         RefreshOpeningStatus();
         updating = false;
@@ -307,16 +380,25 @@ internal sealed class RuleEditor : UserControl
         branchPicker.SelectedIndex = branchIndex;
         branchName.Text = rule?.Name ?? "";
         op.SelectedIndex = rule is null ? -1 : (int)rule.Operator;
-        action.SelectedIndex = rule is null ? -1 : (int)rule.Action;
+        if (action.Items.Count > Actions.Length) action.Items.RemoveAt(Actions.Length);
+        var actionIndex = rule is null ? -1 : Array.IndexOf(Actions, rule.Action);
+        if (rule is not null && actionIndex < 0)
+        {
+            actionIndex = Actions.Length;
+            action.Items.Add($"Ação anterior · {RuleEngine.OutputLabel(rule).Split('·')[0].Trim()}");
+        }
+        action.SelectedIndex = actionIndex;
         match.Text = rule?.Match ?? "";
         reply.Text = rule?.Reply ?? "";
         fieldValue.Text = rule?.Value ?? "";
         RefreshStagePickers();
         updating = false;
-        branchName.Enabled = op.Enabled = action.Enabled = nextPicker.Enabled = newTarget.Enabled = deleteBranch.Enabled = rule is not null;
-        UpdateRuleFields(rule);
+        branchName.Enabled = op.Enabled = action.Enabled = deleteBranch.Enabled = rule is not null;
+        nextPicker.Enabled = newTarget.Enabled = rule is not null || Active.FullScript is not null;
         up.Enabled = branchIndex > 0;
         down.Enabled = branchIndex >= 0 && branchIndex < branches.Count - 1;
+        LayoutInspector();
+        UpdateRuleFields(rule);
         Present();
     }
 
@@ -324,15 +406,17 @@ internal sealed class RuleEditor : UserControl
 
     private void UpdateBranch()
     {
-        if (updating || branchIndex < 0 || op.SelectedIndex < 0 || action.SelectedIndex < 0) return;
+        if (updating || Active.FullScript is not null || branchIndex < 0 || op.SelectedIndex < 0 || action.SelectedIndex < 0) return;
         var operation = (RuleOperator)op.SelectedIndex;
+        var old = Active.Branches[branchIndex];
+        var selectedAction = action.SelectedIndex < Actions.Length ? Actions[action.SelectedIndex] : old.Action;
         var item = new ReplyRule(branchName.Text, operation, match.Text, reply.Text, (nextPicker.SelectedItem as Target)?.Id,
-            (ReplyAction)action.SelectedIndex, fieldValue.Text);
+            selectedAction, fieldValue.Text, old.OutputSide);
         Active.Branches[branchIndex] = item;
         branchPicker.Items[branchIndex] = BranchLabel(item);
         UpdateRuleFields(item);
         MarkDirty();
-        if (operation == RuleOperator.Regex && !string.IsNullOrWhiteSpace(item.Match) && !RuleEngine.IsValidRegex(item.Match))
+        if (operation == RuleOperator.Regex && !string.IsNullOrWhiteSpace(item.Match) && !RuleEngine.IsRegexTemplate(item.Match) && !RuleEngine.IsValidRegex(item.Match))
             note.Text = "Regex inválida. Confira o padrão e as flags.";
         Present();
     }
@@ -347,17 +431,24 @@ internal sealed class RuleEditor : UserControl
             _ => "Texto procurado",
         };
         reply.Enabled = rule is not null && rule.Action != ReplyAction.None;
-        reply.Visible = replyLabel.Visible = rule?.Action != ReplyAction.None;
+        reply.Visible = replyLabel.Visible = Active.FullScript is null && rule?.Action is not (null or ReplyAction.None);
         replyLabel.Text = rule?.Action switch
         {
             null or ReplyAction.Text => "Resposta",
             ReplyAction.Script => "JavaScript",
+            ReplyAction.SelectOption => "Opção",
             _ => "Rótulo",
         };
-        reply.PlaceholderText = rule?.Action == ReplyAction.Script ? "Ex. variables.nome = input.trim(); return variables.nome;" : "";
+        reply.PlaceholderText = rule?.Action switch
+        {
+            ReplyAction.Script => "Código JavaScript da saída",
+            ReplyAction.SelectOption => "Número a partir de 1, rótulo ou {{variavel}}",
+            ReplyAction.Text => "Texto a enviar · use {{variavel}} para dados do script",
+            _ => "",
+        };
         reply.AccessibleName = rule?.Action == ReplyAction.Script ? "Script JavaScript da saída" : "Resposta do caminho";
         fieldValue.Enabled = rule?.Action is ReplyAction.FlowField or ReplyAction.MenuItem;
-        fieldValue.Visible = valueLabel.Visible = fieldValue.Enabled;
+        fieldValue.Visible = valueLabel.Visible = Active.FullScript is null && fieldValue.Enabled;
         valueLabel.Text = rule?.Action == ReplyAction.MenuItem ? "Abre menu" : "Valor";
         fieldValue.PlaceholderText = rule?.Action == ReplyAction.MenuItem ? "Rótulo exato do botão que abre o menu (opcional)" : "Valor que será preenchido";
         fieldValue.AccessibleName = rule?.Action == ReplyAction.MenuItem ? "Rótulo do botão que abre o menu" : "Valor do campo do formulário";
@@ -405,11 +496,15 @@ internal sealed class RuleEditor : UserControl
             return;
         }
         var origin = Active;
-        var point = connect ? new Point(origin.X + 360, origin.Y + branchIndex * 50) : canvas.NewStagePoint();
-        var stage = new FlowStage(Guid.NewGuid(), $"Entrada {flow.Stages.Count + 1}",
+        var output = origin.FullScript is not null ? origin.FullScriptOutputSide :
+            branchIndex >= 0 ? origin.Branches[branchIndex].OutputSide : PortSide.Bottom;
+        var point = connect ? canvas.TargetPoint(origin, output) : canvas.NewStagePoint();
+        var stage = new FlowStage(Guid.NewGuid(), $"Bloco {flow.Stages.Count + 1}",
             Math.Clamp(point.X, -RuleEngine.MaxCoordinate, RuleEngine.MaxCoordinate),
-            Math.Clamp(point.Y, -RuleEngine.MaxCoordinate, RuleEngine.MaxCoordinate), []);
-        if (connect && branchIndex >= 0)
+            Math.Clamp(point.Y, -RuleEngine.MaxCoordinate, RuleEngine.MaxCoordinate), [], WaitForInput: true);
+        if (connect && origin.FullScript is not null)
+            UpdateStage(origin with { FullScriptTarget = stage.Id });
+        else if (connect && branchIndex >= 0)
             origin.Branches[branchIndex] = origin.Branches[branchIndex] with { NextStageId = stage.Id };
         flow.Stages.Add(stage);
         MarkDirty();
@@ -430,6 +525,12 @@ internal sealed class RuleEditor : UserControl
         if (MessageBox.Show(this, $"Excluir “{Active.Name}” e suas ligações?", "Excluir entrada", MessageBoxButtons.YesNo,
             MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         flow.Stages.Remove(Active);
+        for (var i = 0; i < flow.Stages.Count; i++)
+        {
+            var stage = flow.Stages[i];
+            if (stage.FullScriptTarget == selected)
+                flow.Stages[i] = stage with { FullScriptTarget = null };
+        }
         foreach (var stage in flow.Stages)
             for (var i = 0; i < stage.Branches.Count; i++)
                 if (stage.Branches[i].NextStageId == selected)
@@ -460,7 +561,7 @@ internal sealed class RuleEditor : UserControl
         RefreshFlows();
         SelectStage(flow.StartStageId);
         canvas.Fit();
-        note.Text = "Clique numa saída para ligá-la a outra entrada. Arraste o fundo e use a roda para ampliar.";
+        note.Text = "";
     }
 
     private bool Commit(FlowLibrary next)
@@ -476,8 +577,8 @@ internal sealed class RuleEditor : UserControl
 
     private bool ValidatePatterns()
     {
-        var problem = flow.Stages.FirstOrDefault(stage => stage.Branches.Any(rule => rule.Operator == RuleOperator.Regex &&
-            !string.IsNullOrWhiteSpace(rule.Match) && !RuleEngine.IsValidRegex(rule.Match)));
+        var problem = flow.Stages.FirstOrDefault(stage => stage.FullScript is null && stage.Branches.Any(rule => rule.Operator == RuleOperator.Regex &&
+            !string.IsNullOrWhiteSpace(rule.Match) && !RuleEngine.IsRegexTemplate(rule.Match) && !RuleEngine.IsValidRegex(rule.Match)));
         if (problem is null) return true;
         note.Text = $"Corrija a regex em “{problem.Name}”.";
         return false;

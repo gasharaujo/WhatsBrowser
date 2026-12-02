@@ -47,7 +47,7 @@ internal sealed class MainWindow : Form
         editor = new RuleEditor(dataDir);
         quickReplies = new QuickReplyPanel(dataDir);
         sender = new WhatsAppSender(CallAsync, DispatchInputAsync);
-        interactions = new WhatsAppInteractions(CallAsync);
+        interactions = new WhatsAppInteractions(CallAsync, EscapeMenuAsync);
         quickReplies.SendRequested += SendQuickReplyAsync;
         interactionsPanel.ReadRequested += ReadInteractionsAsync;
         interactionsPanel.UseRequested += UseInteractionAsync;
@@ -201,7 +201,15 @@ internal sealed class MainWindow : Form
     private Task<PageResult> SendMessageAsync(string reply, MatchSession? active = null, IncomingMessage? message = null)
     {
         if (ActiveForm == this) web.Focus();
-        return sender.SendAsync(reply, active?.Token, message?.Id, () => !closing && ready && (active is null || session == active));
+        var id = message?.Id;
+        return sender.SendAsync(reply, active?.Token, id is "" || id?.StartsWith("flow:", StringComparison.Ordinal) == true ? null : id,
+            () => !closing && ready && (active is null || session == active));
+    }
+
+    private async Task EscapeMenuAsync()
+    {
+        await DispatchInputAsync("Input.dispatchKeyEvent", new { type = "rawKeyDown", key = "Escape", code = "Escape", windowsVirtualKeyCode = 27 });
+        await DispatchInputAsync("Input.dispatchKeyEvent", new { type = "keyUp", key = "Escape", code = "Escape", windowsVirtualKeyCode = 27 });
     }
 
     private Task DispatchInputAsync(string method, object parameters)
@@ -279,21 +287,24 @@ internal sealed class MainWindow : Form
                 SetStatus("A última mensagem recebida não tem texto que possa ser lido.");
                 return;
             }
-            var steps = await Task.Run(() => run.ProcessMessage(message.Text, message.Options ?? [])
-                .FirstOrDefault(item => item.Branch is { } branch && NeedsWhatsApp(branch)));
-            if (steps?.Branch is not { } response)
+            var step = await Task.Run(() => run.ProcessMessage(message.Text, message.Options ?? [])
+                .FirstOrDefault(item => item.Commands.Count > 0 || item.Branch is { } branch && NeedsWhatsApp(branch)));
+            if (step is null)
             {
                 SetStatus("O fluxo não produziu uma resposta para preparar com a última mensagem recebida.");
                 return;
             }
-            if (response.Action != ReplyAction.Text)
+            var command = step.Commands.FirstOrDefault();
+            var reply = command is null ? (step.Branch?.Action == ReplyAction.Text ? step.Branch.Reply : null)
+                : command.Kind == "send" ? command.Text : null;
+            if (reply is null)
             {
                 SetStatus("Use a aba Interações para escolher a opção ou ative o fluxo para executar essa saída.");
                 return;
             }
-            var result = await CallAsync(new { action = "stage", token = Guid.NewGuid(), message.Id, reply = response.Reply.Trim() });
+            var result = await CallAsync(new { action = "stage", token = Guid.NewGuid(), message.Id, reply = reply.Trim() });
             SetStatus(result.State == "prepared"
-                ? $"Saída “{RuleEditor.BranchLabel(response)}” aplicada. A resposta está no campo do WhatsApp."
+                ? "A resposta está no campo do WhatsApp."
                 : Describe(result.State));
         }
         catch (Exception ex)
@@ -315,7 +326,9 @@ internal sealed class MainWindow : Form
             if (!CanUse(chat)) return;
             var title = string.IsNullOrWhiteSpace(chat.Title) ? "esta conversa" : $"“{chat.Title}”";
             var opening = run.OpeningMessage;
-            var decision = FlowOpeningDialog.Confirm(this, title, opening);
+            var decision = run.SendOpeningImmediately
+                ? new FlowOpeningDialog.Activation(true, false)
+                : FlowOpeningDialog.Confirm(this, title, opening);
             if (decision is null || !ready || closing) return;
 
             var current = await CallAsync(new { action = "watch-arm", token, decision.IncludeLatest });
@@ -336,9 +349,11 @@ internal sealed class MainWindow : Form
                 }
                 openingStatus = sent.State == "sent" ? "Mensagem inicial enviada." : "Envio inicial acionado. Confirmação pendente.";
             }
-            timer.Start();
             var status = $"Automático ativo em {title}. Próxima entrada: {run.Current.Name}.";
             SetStatus(openingStatus is null ? status : $"{openingStatus} {status}");
+            if (run.StartsImmediately && !decision.IncludeLatest)
+                await ProcessIncomingAsync(active, new IncomingMessage("", ""));
+            if (session == active) timer.Start();
         }
         catch (Exception ex)
         {
@@ -369,36 +384,7 @@ internal sealed class MainWindow : Form
             {
                 if (session != active) return;
                 if ((string.IsNullOrWhiteSpace(message.Text) && message.Options is not { Count: > 0 }) || active.Handled.Contains(message.Id)) continue;
-                using var steps = active.Run.ProcessMessage(message.Text, message.Options ?? []).GetEnumerator();
-                while (session == active && await Task.Run(steps.MoveNext))
-                {
-                    if (session != active) return;
-                    var step = steps.Current;
-                    if (step.Branch is not { } branch)
-                    {
-                        SetStatus($"Mensagem recebida em “{step.Stage.Name}”. Nenhuma saída correspondeu.");
-                        break;
-                    }
-                    active.Handled.Add(message.Id);
-                    var submitted = false;
-                    if (NeedsWhatsApp(branch))
-                    {
-                        var sent = branch.Action == ReplyAction.Text
-                            ? await SendMessageAsync(branch.Reply.Trim(), active, message)
-                            : await interactions.ExecuteAsync(branch, message, active.Token, () => session == active && !closing && ready);
-                        if (session != active) return;
-                        if (sent.State is not ("sent" or "submitted" or "interaction-ready" or "interaction-filled" or "interaction-complete"))
-                        {
-                            Stop($"Automático pausado. {Describe(sent.State)}");
-                            return;
-                        }
-                        if (sent.Interaction is { } view) interactionsPanel.Present(view, Describe(sent.State));
-                        submitted = sent.State == "submitted";
-                    }
-                    SetStatus(submitted
-                        ? $"Envio acionado em {active.Title}. Confirmação pendente. Próxima entrada: {step.Next.Name}."
-                        : $"“{RuleEditor.BranchLabel(branch)}” em {active.Title}. Próxima entrada: {step.Next.Name}.");
-                }
+                await ProcessIncomingAsync(active, message);
             }
         }
         catch (Exception ex)
@@ -408,13 +394,119 @@ internal sealed class MainWindow : Form
         finally { End(); }
     }
 
+    private async Task ProcessIncomingAsync(MatchSession active, IncomingMessage message)
+    {
+        var run = active.Run;
+        var input = run.Normalize(message.Text);
+        var originalOptions = message.Options ?? [];
+        IReadOnlyList<InteractiveOption> options = originalOptions;
+        InteractiveView? view = null;
+        var visited = new HashSet<Guid>();
+        bool IsCurrent() => session == active && !closing && ready;
+
+        async Task<bool> DismissMenuAsync()
+        {
+            if (view is not { Kind: "menu" } menu) return true;
+            var result = await interactions.DismissMenuAsync(menu, IsCurrent);
+            if (!Accept(result)) return false;
+            view = null;
+            return true;
+        }
+
+        bool Accept(PageResult result)
+        {
+            if (!IsCurrent()) return false;
+            if (result.State is "sent" or "submitted" or "interaction-ready" or "interaction-filled" or "interaction-complete")
+                return true;
+            var detail = result.State == "interaction-field-error" && result.Title is { Length: > 0 } field ? $" Campo “{field}”." : "";
+            Stop($"Automático pausado. {Describe(result.State)}{detail}");
+            return false;
+        }
+
+        while (IsCurrent())
+        {
+            run.Visit(visited);
+            var stage = run.Current;
+            if (view is null && message.Id.Length > 0 && originalOptions.Any(option => option.Kind == "menu") &&
+                (stage.FullScript is not null || stage.PreScript.Length > 0 ||
+                    stage.Branches.Any(rule => rule.Action == ReplyAction.SelectOption ||
+                        stage.WaitForInput is not null && rule.Operator == RuleOperator.HasOption)))
+            {
+                var result = await interactions.ReadOptionsAsync(message, active.Token, IsCurrent);
+                if (!Accept(result)) return;
+                view = result.Interaction;
+                options = view?.Options ?? originalOptions;
+            }
+            if (view is { Kind: "flow" })
+                await CallAsync(new { action = "watch-consume-flow", token = active.Token, view.Signature });
+            var step = await Task.Run(() => run.EvaluateInput(message.Text, input, options));
+            if (!IsCurrent()) return;
+            if (step.ConsumesInput && message.Id.Length > 0) active.Handled.Add(message.Id);
+
+            var submitted = false;
+            async Task<bool> ApplyAsync(Task<PageResult> action)
+            {
+                var result = await action;
+                if (!Accept(result)) return false;
+                submitted |= result.State == "submitted";
+                if (result.Interaction is { } updated)
+                {
+                    view = updated;
+                    options = updated.Options;
+                    interactionsPanel.Present(updated, Describe(result.State));
+                }
+                else if (result.State == "interaction-complete")
+                {
+                    view = null;
+                    options = originalOptions;
+                }
+                return true;
+            }
+
+            foreach (var command in step.Commands)
+            {
+                if (command.Kind == "send" && !await DismissMenuAsync()) return;
+                var action = command.Kind switch
+                {
+                    "send" => SendMessageAsync(command.Text!.Trim(), active, message),
+                    "menu" => interactions.SelectAsync(view, message, active.Token, command.Index.ToString(System.Globalization.CultureInfo.InvariantCulture), IsCurrent),
+                    "flow" => interactions.ReplyToFlowAsync(view, message, active.Token, command.Values, IsCurrent),
+                    _ => throw new InvalidOperationException("O script retornou uma ação desconhecida."),
+                };
+                if (!await ApplyAsync(action)) return;
+            }
+            if (step.Branch is { } branch && NeedsWhatsApp(branch))
+            {
+                if (branch.Action == ReplyAction.Text && !await DismissMenuAsync()) return;
+                var action = branch.Action switch
+                {
+                    ReplyAction.Text => SendMessageAsync(branch.Reply.Trim(), active, message),
+                    ReplyAction.SelectOption => interactions.SelectAsync(view, message, active.Token, branch.Reply.Trim(), IsCurrent),
+                    _ => interactions.ExecuteAsync(branch, message, active.Token, IsCurrent),
+                };
+                if (!await ApplyAsync(action)) return;
+            }
+            var advance = run.Advance(step);
+            SetStatus(step.Branch is not { } picked
+                ? $"“{stage.Name}” ficou aguardando. Nenhuma saída correspondeu."
+                : $"“{RuleEditor.BranchLabel(picked)}” em {active.Title}. {(submitted ? "Confirmação de envio pendente. " : "")}Próximo bloco: {step.Next.Name}.");
+            if (!advance)
+            {
+                await DismissMenuAsync();
+                return;
+            }
+            input = step.ScriptOutput ?? step.Input;
+        }
+    }
+
     private static bool NeedsWhatsApp(ReplyRule rule) =>
         rule.Action is not (ReplyAction.None or ReplyAction.Script) && !string.IsNullOrWhiteSpace(rule.Reply);
 
     private FlowRun? CreateRun(bool allowOpening = false)
     {
         var run = new FlowRun(editor.Snapshot);
-        if ((allowOpening && run.OpeningMessage is not null) || run.Current.Branches.Any(RuleEngine.IsComplete)) return run;
+        if ((allowOpening && run.OpeningMessage is not null) || run.Current.FullScript is not null ||
+            run.Current.PreScript.Length > 0 || run.Current.Branches.Any(RuleEngine.IsComplete)) return run;
         SetStatus("A entrada inicial precisa de uma saída com condição e resposta ou próxima entrada.");
         return null;
     }
@@ -500,6 +592,7 @@ internal sealed class MainWindow : Form
         "interaction-ambiguous" => "Mais de um controle corresponde ao rótulo. Escolha manualmente na aba Interações.",
         "interaction-option-missing" => "O controle configurado não está disponível na mensagem ou na tela atual.",
         "interaction-field-error" => "O formulário não aceitou o valor configurado.",
+        "interaction-submit-missing" => "Os campos foram preenchidos. O botão de confirmação não pôde ser identificado.",
         "interaction-frame" => "O formulário abriu em um quadro isolado. Use os controles diretamente no WhatsApp Web.",
         "interaction-unconfirmed" => "O WhatsApp Web não confirmou a ação interativa. Confira os controles da conversa.",
         "canceled" => "A operação foi interrompida antes de confirmar o envio.",
