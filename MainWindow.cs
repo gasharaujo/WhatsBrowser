@@ -279,20 +279,21 @@ internal sealed class MainWindow : Form
                 SetStatus("A última mensagem recebida não tem texto que possa ser lido.");
                 return;
             }
-            var step = await Task.Run(() => run.Evaluate(message.Text, message.Options));
-            if (step.Branch is null || string.IsNullOrWhiteSpace(step.Branch.Reply))
+            var steps = await Task.Run(() => run.ProcessMessage(message.Text, message.Options ?? [])
+                .FirstOrDefault(item => item.Branch is { } branch && NeedsWhatsApp(branch)));
+            if (steps?.Branch is not { } response)
             {
-                SetStatus("Nenhuma regra correspondeu à última mensagem recebida.");
+                SetStatus("O fluxo não produziu uma resposta para preparar com a última mensagem recebida.");
                 return;
             }
-            if (step.Branch.Action != ReplyAction.Text)
+            if (response.Action != ReplyAction.Text)
             {
                 SetStatus("Use a aba Interações para escolher a opção ou ative o fluxo para executar essa saída.");
                 return;
             }
-            var result = await CallAsync(new { action = "stage", token = Guid.NewGuid(), message.Id, reply = step.Branch.Reply.Trim() });
+            var result = await CallAsync(new { action = "stage", token = Guid.NewGuid(), message.Id, reply = response.Reply.Trim() });
             SetStatus(result.State == "prepared"
-                ? $"Saída “{RuleEditor.BranchLabel(step.Branch)}” aplicada. A resposta está no campo do WhatsApp."
+                ? $"Saída “{RuleEditor.BranchLabel(response)}” aplicada. A resposta está no campo do WhatsApp."
                 : Describe(result.State));
         }
         catch (Exception ex)
@@ -314,18 +315,15 @@ internal sealed class MainWindow : Form
             if (!CanUse(chat)) return;
             var title = string.IsNullOrWhiteSpace(chat.Title) ? "esta conversa" : $"“{chat.Title}”";
             var opening = run.OpeningMessage;
-            var decision = opening is not null
-                ? FlowOpeningDialog.Confirm(this, title, opening)
-                : MessageBox.Show(this, $"Enviar automaticamente respostas às novas mensagens de {title} enquanto a conversa estiver aberta?",
-                    "Ativar envio automático", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
-            if ((decision != DialogResult.Yes && !(opening is not null && decision == DialogResult.No)) || !ready || closing) return;
+            var decision = FlowOpeningDialog.Confirm(this, title, opening);
+            if (decision is null || !ready || closing) return;
 
-            var current = await CallAsync(new { action = "watch-arm", token });
+            var current = await CallAsync(new { action = "watch-arm", token, decision.IncludeLatest });
             if (!CanUse(current)) return;
             var active = new MatchSession(token, title, run);
             session = active;
             string? openingStatus = null;
-            if (opening is not null && decision == DialogResult.Yes)
+            if (opening is not null && decision.SendOpening)
             {
                 UpdateButtons();
                 SetStatus($"Enviando a mensagem inicial em {title}…");
@@ -370,33 +368,37 @@ internal sealed class MainWindow : Form
             foreach (var message in chat.Fresh ?? [])
             {
                 if (session != active) return;
-                if ((string.IsNullOrWhiteSpace(message.Text) && message.Options is not { Count: > 0 }) || !active.Handled.Add(message.Id)) continue;
-                var step = await Task.Run(() => active.Run.Evaluate(message.Text, message.Options));
-                if (session != active) return;
-                if (step.Branch is null)
+                if ((string.IsNullOrWhiteSpace(message.Text) && message.Options is not { Count: > 0 }) || active.Handled.Contains(message.Id)) continue;
+                using var steps = active.Run.ProcessMessage(message.Text, message.Options ?? []).GetEnumerator();
+                while (session == active && await Task.Run(steps.MoveNext))
                 {
-                    SetStatus($"Mensagem recebida em “{step.Stage.Name}”. Nenhuma saída correspondeu.");
-                    continue;
-                }
-                var submitted = false;
-                if (!string.IsNullOrWhiteSpace(step.Branch.Reply))
-                {
-                    var sent = step.Branch.Action == ReplyAction.Text
-                        ? await SendMessageAsync(step.Branch.Reply.Trim(), active, message)
-                        : await interactions.ExecuteAsync(step.Branch, message, active.Token, () => session == active && !closing && ready);
                     if (session != active) return;
-                    if (sent.State is not ("sent" or "submitted" or "interaction-ready" or "interaction-filled" or "interaction-complete"))
+                    var step = steps.Current;
+                    if (step.Branch is not { } branch)
                     {
-                        Stop($"Automático pausado. {Describe(sent.State)}");
-                        return;
+                        SetStatus($"Mensagem recebida em “{step.Stage.Name}”. Nenhuma saída correspondeu.");
+                        break;
                     }
-                    if (sent.Interaction is { } view) interactionsPanel.Present(view, Describe(sent.State));
-                    submitted = sent.State == "submitted";
+                    active.Handled.Add(message.Id);
+                    var submitted = false;
+                    if (NeedsWhatsApp(branch))
+                    {
+                        var sent = branch.Action == ReplyAction.Text
+                            ? await SendMessageAsync(branch.Reply.Trim(), active, message)
+                            : await interactions.ExecuteAsync(branch, message, active.Token, () => session == active && !closing && ready);
+                        if (session != active) return;
+                        if (sent.State is not ("sent" or "submitted" or "interaction-ready" or "interaction-filled" or "interaction-complete"))
+                        {
+                            Stop($"Automático pausado. {Describe(sent.State)}");
+                            return;
+                        }
+                        if (sent.Interaction is { } view) interactionsPanel.Present(view, Describe(sent.State));
+                        submitted = sent.State == "submitted";
+                    }
+                    SetStatus(submitted
+                        ? $"Envio acionado em {active.Title}. Confirmação pendente. Próxima entrada: {step.Next.Name}."
+                        : $"“{RuleEditor.BranchLabel(branch)}” em {active.Title}. Próxima entrada: {step.Next.Name}.");
                 }
-                active.Run.Advance(step);
-                SetStatus(submitted
-                    ? $"Envio acionado em {active.Title}. Confirmação pendente. Próxima entrada: {step.Next.Name}."
-                    : $"“{RuleEditor.BranchLabel(step.Branch)}” em {active.Title}. Próxima entrada: {step.Next.Name}.");
             }
         }
         catch (Exception ex)
@@ -405,6 +407,9 @@ internal sealed class MainWindow : Form
         }
         finally { End(); }
     }
+
+    private static bool NeedsWhatsApp(ReplyRule rule) =>
+        rule.Action is not (ReplyAction.None or ReplyAction.Script) && !string.IsNullOrWhiteSpace(rule.Reply);
 
     private FlowRun? CreateRun(bool allowOpening = false)
     {

@@ -26,7 +26,8 @@ internal static class Ui
 internal sealed class RuleEditor : UserControl
 {
     internal static readonly string[] OperatorNames = ["Contém", "É igual a", "Começa com", "Termina com", "Qualquer mensagem", "Regex", "Opção disponível"];
-    private static readonly string[] ActionNames = ["Enviar texto", "Quick reply", "Selecionar item do menu", "Abrir WhatsApp Flow", "Usar controle do formulário", "Preencher campo do formulário"];
+    private static readonly string[] ActionNames = ["Enviar texto", "Quick reply", "Selecionar item do menu", "Abrir WhatsApp Flow",
+        "Usar controle do formulário", "Preencher campo do formulário", "Não enviar nada", "Executar JavaScript"];
     private readonly string directory;
     private readonly ComboBox flowPicker = Picker("Fluxo selecionado");
     private readonly ComboBox stagePicker = Picker("Entrada selecionada");
@@ -35,6 +36,7 @@ internal sealed class RuleEditor : UserControl
     private readonly ComboBox op = Picker("Tipo de condição");
     private readonly ComboBox action = Picker("Ação da saída");
     private readonly CheckBox normalize = new() { Text = "Normalizar entrada", AutoSize = true, Margin = new Padding(3, 9, 3, 6) };
+    private readonly CheckBox continueInput = new() { Text = "Avançar sem esperar nova mensagem", Dock = DockStyle.Fill };
     private readonly Label openingStatus = new() { AutoSize = true, ForeColor = Ui.Muted, Margin = new Padding(4, 10, 12, 4) };
     private readonly FlowCanvas canvas = new() { Dock = DockStyle.Fill };
     private readonly TextBox name = Field("Nome da entrada", RuleEngine.MaxName);
@@ -42,6 +44,7 @@ internal sealed class RuleEditor : UserControl
     private readonly TextBox match = Field("Texto ou padrão da condição", RuleEngine.MaxMatch);
     private readonly TextBox fieldValue = Field("Valor do campo do formulário", RuleEngine.MaxReply);
     private readonly Label replyLabel = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly Label valueLabel = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
     private readonly TextBox reply = new()
     {
         Dock = DockStyle.Fill, MaxLength = RuleEngine.MaxReply, Multiline = true,
@@ -76,7 +79,7 @@ internal sealed class RuleEditor : UserControl
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 290));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 326));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 25));
         layout.Controls.Add(BuildFlowBar(), 0, 0);
         var settings = Row(ActionButton("Mensagem inicial…", EditOpeningMessage), openingStatus, normalize);
@@ -115,6 +118,12 @@ internal sealed class RuleEditor : UserControl
             MarkDirty(affectsRules: false);
         };
         name.Leave += (_, _) => { if (!updating) RefreshStagePickers(); };
+        continueInput.CheckedChanged += (_, _) =>
+        {
+            if (updating) return;
+            UpdateStage(Active with { ContinueWithSameInput = continueInput.Checked });
+            MarkDirty();
+        };
         normalize.CheckedChanged += (_, _) =>
         {
             if (updating) return;
@@ -221,11 +230,11 @@ internal sealed class RuleEditor : UserControl
 
     private Control BuildInspector()
     {
-        var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 8, Padding = new Padding(8, 4, 8, 1), Margin = Padding.Empty };
+        var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 9, Padding = new Padding(8, 4, 8, 1), Margin = Padding.Empty };
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 77));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        foreach (var height in new[] { 30, 40, 29, 31, 30 }) fields.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+        foreach (var height in new[] { 30, 30, 40, 29, 31, 30 }) fields.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
         fields.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
         fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
@@ -243,15 +252,19 @@ internal sealed class RuleEditor : UserControl
         deleteBranch.Click += (_, _) => RemoveBranch();
         newTarget.Click += (_, _) => AddStage(true);
         RowField(0, "Entrada", name);
-        RowField(1, "Saídas", branchPicker, Row(ActionButton("+ Saída", AddBranch), up, down, deleteBranch));
-        RowField(2, "Título", branchName, op);
-        RowField(3, "Condição", match);
-        RowField(4, "Ação", action);
-        fields.Controls.Add(replyLabel, 0, 5);
-        fields.Controls.Add(reply, 1, 5);
+        fields.Controls.Add(continueInput, 1, 1);
+        fields.SetColumnSpan(continueInput, 2);
+        RowField(2, "Saídas", branchPicker, Row(ActionButton("+ Saída", AddBranch), up, down, deleteBranch));
+        RowField(3, "Título", branchName, op);
+        RowField(4, "Condição", match);
+        RowField(5, "Ação", action);
+        fields.Controls.Add(replyLabel, 0, 6);
+        fields.Controls.Add(reply, 1, 6);
         fields.SetColumnSpan(reply, 2);
-        RowField(6, "Valor", fieldValue);
-        RowField(7, "Próxima", nextPicker, Row(newTarget));
+        fields.Controls.Add(valueLabel, 0, 7);
+        fields.Controls.Add(fieldValue, 1, 7);
+        fields.SetColumnSpan(fieldValue, 2);
+        RowField(8, "Próxima", nextPicker, Row(newTarget));
         return fields;
     }
 
@@ -275,6 +288,7 @@ internal sealed class RuleEditor : UserControl
         canvas.CancelConnection();
         updating = true;
         name.Text = Active.Name;
+        continueInput.Checked = Active.ContinueWithSameInput;
         normalize.Checked = flow.NormalizeInput;
         RefreshOpeningStatus();
         updating = false;
@@ -299,7 +313,7 @@ internal sealed class RuleEditor : UserControl
         fieldValue.Text = rule?.Value ?? "";
         RefreshStagePickers();
         updating = false;
-        branchName.Enabled = op.Enabled = action.Enabled = reply.Enabled = nextPicker.Enabled = newTarget.Enabled = deleteBranch.Enabled = rule is not null;
+        branchName.Enabled = op.Enabled = action.Enabled = nextPicker.Enabled = newTarget.Enabled = deleteBranch.Enabled = rule is not null;
         UpdateRuleFields(rule);
         up.Enabled = branchIndex > 0;
         down.Enabled = branchIndex >= 0 && branchIndex < branches.Count - 1;
@@ -332,9 +346,21 @@ internal sealed class RuleEditor : UserControl
             RuleOperator.HasOption => "Rótulo da opção exibida",
             _ => "Texto procurado",
         };
-        replyLabel.Text = rule?.Action is null or ReplyAction.Text ? "Resposta" : "Rótulo";
-        fieldValue.Enabled = rule?.Action == ReplyAction.FlowField;
-        fieldValue.PlaceholderText = fieldValue.Enabled ? "Valor que será preenchido" : "Usado ao preencher um campo";
+        reply.Enabled = rule is not null && rule.Action != ReplyAction.None;
+        reply.Visible = replyLabel.Visible = rule?.Action != ReplyAction.None;
+        replyLabel.Text = rule?.Action switch
+        {
+            null or ReplyAction.Text => "Resposta",
+            ReplyAction.Script => "JavaScript",
+            _ => "Rótulo",
+        };
+        reply.PlaceholderText = rule?.Action == ReplyAction.Script ? "Ex. variables.nome = input.trim(); return variables.nome;" : "";
+        reply.AccessibleName = rule?.Action == ReplyAction.Script ? "Script JavaScript da saída" : "Resposta do caminho";
+        fieldValue.Enabled = rule?.Action is ReplyAction.FlowField or ReplyAction.MenuItem;
+        fieldValue.Visible = valueLabel.Visible = fieldValue.Enabled;
+        valueLabel.Text = rule?.Action == ReplyAction.MenuItem ? "Abre menu" : "Valor";
+        fieldValue.PlaceholderText = rule?.Action == ReplyAction.MenuItem ? "Rótulo exato do botão que abre o menu (opcional)" : "Valor que será preenchido";
+        fieldValue.AccessibleName = rule?.Action == ReplyAction.MenuItem ? "Rótulo do botão que abre o menu" : "Valor do campo do formulário";
     }
 
     private void AddBranch()

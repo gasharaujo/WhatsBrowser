@@ -143,8 +143,10 @@ internal sealed class FlowCanvas : Control
             graphics.DrawRectangle(isSelected ? focus : border, box.X, box.Y, box.Width, box.Height);
             if (zoom < .23f) continue;
             var initial = stage.Id == flow.StartStageId;
-            graphics.DrawString(stage.Name, nameFont, ink, new RectangleF(box.X + 12, box.Y + 10, box.Width - (initial ? 70 : 23), 25), text);
-            if (initial) graphics.DrawString("INÍCIO", compactFont, green, box.Right - 57, box.Y + 14);
+            var marker = stage.ContinueWithSameInput ? (initial ? "INÍCIO · SEM ESPERA" : "SEM ESPERA") : initial ? "INÍCIO" : "";
+            var markerWidth = marker.Length == 0 ? 0 : graphics.MeasureString(marker, compactFont).Width + 6;
+            graphics.DrawString(stage.Name, nameFont, ink, new RectangleF(box.X + 12, box.Y + 10, box.Width - markerWidth - 23, 25), text);
+            if (marker.Length > 0) graphics.DrawString(marker, compactFont, green, box.Right - markerWidth - 6, box.Y + 14);
             if (stage.Branches.Count == 0)
                 graphics.DrawString("Adicione uma saída no painel abaixo", bodyFont, muted, box.X + 12, box.Y + HeaderHeight + 3);
             for (var i = 0; i < stage.Branches.Count; i++)

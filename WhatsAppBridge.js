@@ -12,7 +12,8 @@
         return null;
     };
     const dialogSelectors = '[role="dialog"], [aria-modal="true"], [role="listbox"], [role="menu"], ' +
-        '[data-testid*="flow-dialog"], [data-testid*="flow-screen"], [data-testid*="list-message-options"], [data-testid*="list-message-modal"]';
+        '[data-testid*="flow-dialog"], [data-testid*="flow-screen"], [data-testid*="list-message-options"], ' +
+        '[data-testid*="list-message-modal"], [data-testid*="list-picker"], [data-testid*="single-select-modal"]';
     const activeDialogs = () => [...document.querySelectorAll(dialogSelectors)].filter(visible);
     const activeInteraction = state.interaction;
     const formOverlay = activeInteraction?.mode === 'flow' && activeInteraction.panel?.isConnected &&
@@ -51,12 +52,20 @@
     const labelOf = (node) => clean(node.innerText || node.getAttribute('aria-label') || node.getAttribute('title') || node.textContent).slice(0, 250);
     const enabled = (node) => visible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true';
     const controls = 'button, [role="button"], [role="option"], [role="radio"], [role="checkbox"], [role="menuitem"], [role="menuitemradio"]';
-    const actionMarker = '[data-testid*="quick-reply" i], [data-testid*="reply-button" i], [data-testid*="list-button" i], ' +
+    const menuMarker = '[data-testid*="list-button" i], [data-testid*="list-cta" i], [data-testid*="list-msg-cta" i], ' +
         '[data-testid*="list-message-button" i], [data-testid*="list-msg-button" i], [data-testid*="list-message-cta" i], ' +
-        '[data-testid*="single-select" i], [data-testid*="single_select" i], [data-testid*="flow-button" i], [data-testid*="interactive-button" i]';
-    const semanticButton = 'button, [role="button"], [tabindex="0"], [aria-haspopup]';
+        '[data-testid*="single-select-button" i], [data-testid*="singleselectbutton" i], [data-button-type="list" i], ' +
+        '[data-button-type="single_select" i], [data-action-type="single_select" i]';
+    const actionMarker = `${menuMarker}, [data-testid*="quick-reply" i], [data-testid*="reply-button" i], ` +
+        '[data-testid*="flow-button" i], [data-testid*="interactive-button" i]';
+    const semanticButton = 'button, [role="button"], [tabindex="0"], [aria-haspopup], [aria-controls]';
     const clickable = `${semanticButton}, ${actionMarker}`;
     const iconSelector = '[data-icon], [data-testid*="icon" i]';
+    const menuCaption = /^(?:(?:ver|abrir|mostrar) (?:a |o |as )?(?:lista|menu|opções)|(?:escolha|escolher|selecionar|selecione) (?:uma )?opção|(?:view|open|show) (?:the )?(?:list|menu|options)|choose an option)$/i;
+    const menuIcon = /list|single[-_ ]?select/i;
+    const menuRows = '[data-testid*="list-message-row"], [data-testid*="list-row"], [data-testid*="list-message-item"], ' +
+        '[role="option"], [role="radio"], [role="menuitem"], [role="menuitemradio"], input[type="radio"]';
+    const captionNodes = (scope) => [...scope.querySelectorAll('span, div')].filter((node) => node.textContent.length < 50 && menuCaption.test(clean(node.textContent)));
 
     function content(scope, options) {
         const blocked = (node) => options.some((item) => item.node.contains(node)) ||
@@ -112,10 +121,17 @@
         const incoming = direction ? direction.classList.contains('message-in') :
             id.startsWith('false_') ? true : id.startsWith('true_') ? false : tail ? (tail.getAttribute('data-icon') || tail.getAttribute('data-testid')) === 'tail-in' : null;
         let scope = native && (!direction || native.contains(direction)) ? native : direction || element;
+        const singleMessage = (wrapper) => !wrapper.querySelector('header, footer, [role="log"], [role="grid"]') &&
+            [...wrapper.querySelectorAll(nativeSelector)].every((node) => node === native || scope.contains(node)) &&
+            [...wrapper.querySelectorAll(directionSelector)].every((node) => node === direction || scope.contains(node));
         const wrapper = scope.closest(messageContainer);
-        if (wrapper && [...wrapper.querySelectorAll(nativeSelector)].every((node) => node === native || scope.contains(node)) &&
-            [...wrapper.querySelectorAll(directionSelector)].every((node) => node === direction || scope.contains(node)))
-            scope = wrapper;
+        if (wrapper && singleMessage(wrapper)) scope = wrapper;
+        else if (scope.parentElement && scope.parentElement !== panel && scope.parentElement.childElementCount <= 8) {
+            const siblingActions = [...scope.parentElement.children].some((node) => node !== scope &&
+                !node.closest(excluded) && (node.matches(clickable) || node.querySelector(clickable) ||
+                    captionNodes(node).length || menuCaption.test(clean(node.textContent))));
+            if (siblingActions && singleMessage(scope.parentElement)) scope = scope.parentElement;
+        }
         const row = [direction, scope, element].find(visible) || [...scope.children].find(visible);
         return { id, key: parts?.[2] || '', row, scope, incoming };
     }
@@ -124,15 +140,10 @@
         const rows = new Map();
         const fallbackCounts = new Map();
         const elements = new Set();
-        for (const element of panel.querySelectorAll(`${directionSelector}, ${nativeSelector}, ${messageContainer}`)) {
-            if (footer !== panel && footer.contains(element)) continue;
-            const { id, key, row, scope, incoming } = identify(element);
-            if (!row || incoming === null || elements.has(scope) || id && rows.has(id)) continue;
+        function remember({ id, key, row, scope, incoming }, options, text) {
             elements.add(scope);
             const label = (scope.matches('[data-pre-plain-text]') ? scope : scope.querySelector('[data-pre-plain-text]'))
                 ?.getAttribute('data-pre-plain-text')?.trim() || '';
-            const options = messageOptions(scope);
-            const text = content(scope, options);
             let rowId = id;
             if (!rowId) {
                 const signature = `${incoming}:${label}:${text.length}:${text.slice(0, 90)}:${text.slice(-60)}`;
@@ -142,7 +153,47 @@
             }
             rows.set(rowId, { id: rowId, key, incoming, element: row, label, text, options: incoming ? options : [] });
         }
-        return [...rows.values()];
+        for (const element of panel.querySelectorAll(`${directionSelector}, ${nativeSelector}, ${messageContainer}`)) {
+            if (footer !== panel && footer.contains(element)) continue;
+            const message = identify(element);
+            if (!message.row || message.incoming === null || elements.has(message.scope) || message.id && rows.has(message.id)) continue;
+            const options = messageOptions(message.scope);
+            remember(message, options, content(message.scope, options));
+        }
+        for (const caption of captionNodes(panel)) {
+            if (!visible(caption) || caption.closest(`${excluded}, header, footer, ${dialogSelectors}`) ||
+                [...elements].some((scope) => scope.contains(caption))) continue;
+            const card = unmarkedMenu(caption);
+            if (card && !elements.has(card.scope)) remember(card, card.options, card.text);
+        }
+        return [...rows.values()].sort((a, b) =>
+            a.element === b.element ? 0 : a.element.compareDocumentPosition(b.element) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+    }
+
+    function unmarkedMenu(caption) {
+        const surface = panel.getBoundingClientRect();
+        for (let scope = caption.parentElement, depth = 0; scope && scope !== panel && depth < 7; scope = scope.parentElement, depth++) {
+            if (scope.querySelector('header, footer, [role="log"], [role="grid"], [role="listbox"]') ||
+                scope.querySelectorAll(`${nativeSelector}, ${directionSelector}, ${messageContainer}`).length > 3) break;
+            const body = [...scope.querySelectorAll('[data-pre-plain-text], [data-testid*="message-body" i], strong, b'), ...scope.children]
+                .find((node) => !node.contains(caption) && !node.closest(messageChrome) && visible(node) &&
+                    clean(node.textContent).length >= 12);
+            if (!body) continue;
+            const options = messageOptions(scope);
+            const trigger = options.find((item) => item.kind === 'menu' && item.node.contains(caption));
+            if (!trigger || trigger.node.contains(body)) continue;
+            const aligned = trigger.node.getBoundingClientRect();
+            const bodyBounds = body.getBoundingClientRect();
+            const gap = aligned.top - bodyBounds.bottom;
+            if (gap < -4 || gap > 48 || bodyBounds.right <= aligned.left || bodyBounds.left >= aligned.right) continue;
+            const text = content(scope, options);
+            if (!text || menuCaption.test(text)) continue;
+            const onIncomingSide = surface.right - aligned.right - (aligned.left - surface.left) > 24;
+            const message = identify(scope);
+            if (message.incoming === false || message.incoming === null && !onIncomingSide) return null;
+            return { ...message, scope, row: visible(scope) ? scope : trigger.node, incoming: true, text, options };
+        }
+        return null;
     }
 
     const rows = readRows();
@@ -166,7 +217,9 @@
             const style = getComputedStyle(node);
             if (overflow > 45 && /auto|scroll/.test(style.overflowY)) {
                 if (node.scrollTop < 0 || style.flexDirection === 'column-reverse') return Math.abs(node.scrollTop) < 135;
-                return overflow - node.scrollTop < 135;
+                const last = rows.at(-1).element.getBoundingClientRect();
+                const viewport = node.getBoundingClientRect();
+                return overflow - node.scrollTop < 135 || last.bottom > viewport.top && last.bottom <= viewport.bottom + 20;
             }
         }
         return true;
@@ -174,8 +227,23 @@
 
     function messageOptions(scope) {
         const options = [];
-        for (const candidate of scope.querySelectorAll(`${clickable}, ${iconSelector}`)) {
-            const ancestor = candidate.closest(clickable);
+        const captions = new Set(captionNodes(scope));
+        const candidates = new Set([...scope.querySelectorAll(`${clickable}, ${iconSelector}`), ...captions]);
+        for (const candidate of candidates) {
+            let ancestor = candidate.closest(clickable);
+            const listIcon = candidate.matches(iconSelector) && menuIcon.test(`${candidate.getAttribute('data-icon')} ${candidate.getAttribute('data-testid')}`);
+            if (!ancestor && (listIcon || captions.has(candidate))) {
+                const caption = captions.has(candidate) ? clean(candidate.textContent) : "";
+                let handler = null;
+                for (let parent = candidate, depth = 0; parent && parent !== scope && depth < 5; parent = parent.parentElement, depth++) {
+                    const text = clean(parent.textContent);
+                    if (caption && text !== caption || !caption && text.length > 250) break;
+                    if (!text) continue;
+                    if (typeof parent.onclick === 'function') handler = parent;
+                    if (getComputedStyle(parent).cursor === 'pointer' || caption && parent.querySelector('svg')) ancestor = parent;
+                }
+                ancestor = handler || ancestor;
+            }
             const node = ancestor && !ancestor.matches(semanticButton) ? first(ancestor, [semanticButton]) || ancestor : ancestor;
             if (!node || node === scope || !scope.contains(node) || !enabled(node) || node.closest(excluded) || node.matches('[role="link"]') ||
                 options.some((item) => item.node.contains(node) || node.contains(item.node))) continue;
@@ -187,17 +255,24 @@
             if (!label || /msg-menu|context-menu|down-context|reaction|forward|retry|download|play|pause|call|open-link|external-link|cta[-_]?url|location|payment|catalog/i.test(markers) ||
                 /^(?:menu (?:d[ae] )?mensagem|mais opções|more options|message menu|encaminhar|forward|reagir|react|baixar|download|ligar|call|abrir link|open link)$/i.test(label)) continue;
             const popup = node.getAttribute('aria-haspopup');
+            const controlled = document.getElementById(node.getAttribute('aria-controls') || '');
             const kind = /(?:^|[\s_-])(?:flows?|form)(?:[\s_-]|$)/i.test(markers) ||
                 /^(?:abrir formulário|open form|open flow|ver resposta|view response)$/i.test(label) ? 'flow' :
+                node.matches(menuMarker) || node.closest(menuMarker) ||
                 /(?:^|[\s_-])(?:list|listmessage|singleselect)(?:[\s_-]|$)|single[-_ ]select|message[-_ ]menu[-_ ]button|menu[-_ ](?:list|options|button)/i.test(markers) ||
-                popup === 'listbox' || popup === 'menu' ||
-                /^(?:(?:ver|abrir|mostrar) (?:a |o |as )?(?:lista|menu|opções)|(?:escolha|escolher|selecionar|selecione) (?:uma )?opção|(?:view|open|show) (?:the )?(?:list|menu|options)|choose an option)$/i.test(label)
+                /^(?:listbox|menu|true|dialog)$/.test(popup) || controlled && isMenuScreen(controlled) ||
+                menuCaption.test(label)
                     ? 'menu' : 'button';
             if (kind === 'button' && !node.matches('button, [role="button"], [data-testid*="quick-reply" i], [data-testid*="reply-button" i], [data-testid*="interactive-button" i]'))
                 continue;
             options.push({ node, kind, label });
         }
         return options.slice(0, 24);
+    }
+
+    function isMenuScreen(root) {
+        return root.matches('[role="listbox"], [role="menu"], [data-testid*="list-message-"], [data-testid*="list-picker"], [data-testid*="single-select-modal"]') ||
+            Boolean(root.querySelector(menuRows));
     }
 
     function fieldLabel(node) {
@@ -208,8 +283,7 @@
 
     function screenOptions(root, mode) {
         const list = [];
-        const knownMenuItems = '[data-testid*="list-message-row"], [data-testid*="list-row"], [data-testid*="list-message-item"], ' +
-            '[role="option"], [role="radio"], [role="menuitem"], [role="menuitemradio"], input[type="radio"]';
+        const knownMenuItems = menuRows;
         for (const node of root.querySelectorAll(`${controls}, ${knownMenuItems}, input, textarea, select`)) {
             if (!enabled(node) || node.closest(excluded) || list.some((item) => item.node === node || item.node.contains(node))) continue;
             const tag = node.tagName;
@@ -321,7 +395,7 @@
 
     if (request.action === 'watch-start') {
         if (!identified) return { state: 'unidentified-chat' };
-        state.watch = { ...target, token: request.token, previous: rows.map((row) => row.id), followEnd: nearEnd() };
+        state.watch = { ...target, token: request.token, previous: rows.map((row) => row.id), followEnd: nearEnd(), candidates: new Map() };
         return current();
     }
     if (request.action === 'watch-arm') {
@@ -329,6 +403,10 @@
         if (watch?.token !== request.token || !sameChat(watch)) return { state: 'chat-changed' };
         watch.previous = rows.map((row) => row.id);
         watch.followEnd = nearEnd();
+        watch.candidates = new Map();
+        const latest = rows.findLast((row) => row.incoming);
+        if (request.includeLatest && watch.followEnd && latest)
+            watch.candidates.set(latest.id, { firstSeen: performance.now(), interactiveOnly: true });
         if (key) Object.assign(watch, { key, anchor });
         return current();
     }
@@ -354,7 +432,35 @@
         const previous = new Set(watch.previous);
         const overlap = rows.findLastIndex((row) => previous.has(row.id));
         const rebase = !watch.followEnd || previous.size > 0 && overlap === -1;
-        const fresh = rebase ? [] : rows.slice(overlap + 1).filter((row) => row.incoming).map(incoming);
+        const fresh = [];
+        const now = performance.now();
+        if (rebase) watch.candidates.clear();
+        else {
+            for (const row of rows.slice(overlap + 1)) {
+                if (row.incoming && !watch.candidates.has(row.id)) watch.candidates.set(row.id, { firstSeen: now });
+            }
+            const indexed = new Map(rows.map((row) => [row.id, row]));
+            for (const [id, candidate] of watch.candidates) {
+                const row = indexed.get(id);
+                if (!row || now - candidate.firstSeen > 5000 && candidate.signature !== undefined) {
+                    watch.candidates.delete(id);
+                    continue;
+                }
+                if (!row.options.length && now - candidate.firstSeen < 350) {
+                    if (candidate.interactiveOnly) continue;
+                    break;
+                }
+                if (candidate.interactiveOnly && !row.options.length || !row.text && !row.options.length) {
+                    if (now - candidate.firstSeen > 5000) watch.candidates.delete(id);
+                    continue;
+                }
+                const signature = JSON.stringify([row.text, row.options.map(({ kind, label }) => [kind, label])]);
+                if (signature !== candidate.signature) {
+                    candidate.signature = signature;
+                    fresh.push(incoming(row));
+                }
+            }
+        }
         watch.previous = rows.map((row) => row.id);
         watch.followEnd = true;
         if (key) Object.assign(watch, { key, anchor });
@@ -369,10 +475,12 @@
             const watch = request.watch ? state.watch : null;
             if (request.watch && (watch?.token !== request.watch || !sameChat(watch) || !nearEnd())) return { state: 'chat-changed' };
             if (!watch) {
-                const root = activeDialogs().find((dialog) => /flow/.test(dialog.getAttribute('data-testid') || ''));
+                const root = activeDialogs().find((dialog) => /flow/.test(dialog.getAttribute('data-testid') || '') ||
+                    isMenuScreen(dialog) && screenOptions(dialog, 'menu').some((item) => item.kind === 'option'));
                 if (root) {
-                    if (!screenOptions(root, 'flow').length && root.querySelector('iframe')) return { state: 'interaction-frame' };
-                    state.interaction = { ...target, token: request.token, mode: 'flow', root, previousDialogs: new Set() };
+                    const mode = /flow/.test(root.getAttribute('data-testid') || '') ? 'flow' : 'menu';
+                    if (mode === 'flow' && !screenOptions(root, mode).length && root.querySelector('iframe')) return { state: 'interaction-frame' };
+                    state.interaction = { ...target, token: request.token, mode, root, previousDialogs: new Set() };
                     return showInteraction(state.interaction);
                 }
             }
@@ -400,6 +508,13 @@
             const pending = ui.pending;
             if (!pending) return showInteraction(ui);
             const echo = rows.some((row) => !row.incoming && !pending.outgoing.has(row.id) && row.text === pending.label);
+            if (ui.mode === 'message' && ui.previousDialogs) {
+                const menu = activeDialogs().find((root) => !ui.previousDialogs.has(root) && isMenuScreen(root) && screenOptions(root, 'menu').length);
+                if (menu) {
+                    Object.assign(ui, { mode: 'menu', root: menu, pending: null });
+                    return showInteraction(ui);
+                }
+            }
             if (ui.root && !visible(ui.root)) {
                 const nextRoot = screenFrom(ui);
                 if (nextRoot) ui.root = nextRoot;
@@ -456,13 +571,14 @@
             if (changed && ui.watch && state.watch?.token === ui.watch) state.watch.flowScreen = null;
             return showInteraction(ui, 'interaction-filled');
         }
-        if (control.kind === 'menu' || control.kind === 'flow') {
-            ui.mode = control.kind;
+        if (control.kind === 'menu' || control.kind === 'flow' || request.asMenu && control.kind === 'button') {
+            ui.mode = control.kind === 'flow' ? 'flow' : 'menu';
             ui.previousDialogs = new Set(activeDialogs());
             ui.opening = true;
             control.node.click();
             return { state: 'interaction-opening' };
         }
+        if (ui.mode === 'message') ui.previousDialogs = new Set(activeDialogs());
         ui.pending = { kind: control.kind, label: control.label, signature: view.interaction.signature,
             confirmBefore: view.items.some((item) => item.kind === 'confirm'), selected: pickedState(control.node),
             outgoing: new Set(rows.filter((row) => !row.incoming).map((row) => row.id)) };

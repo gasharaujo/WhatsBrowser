@@ -56,16 +56,11 @@ internal sealed class FlowTester : Form
             input.ReadOnly = true;
             try
             {
-                var steps = await Task.Run(() => messages.Select(message =>
-                {
-                    var step = current.Evaluate(message);
-                    current.Advance(step);
-                    return step;
-                }).ToArray());
+                var steps = await Task.Run(() => messages.SelectMany(message => current.ProcessMessage(message)).ToArray());
                 if (IsDisposed) return;
                 foreach (var step in steps)
                     results.Rows.Add(step.Input, step.Stage.Name, step.Branch is null ? "Sem condição correspondente" : RuleEditor.BranchLabel(step.Branch),
-                        step.Branch is { } branch ? RuleEngine.OutputLabel(branch) : "", step.Next.Name);
+                        step.Branch is { } branch ? step.ScriptOutput ?? RuleEngine.OutputLabel(branch) : "", step.Next.Name);
                 input.Clear();
                 if (results.Rows.Count > 0) results.FirstDisplayedScrollingRowIndex = results.Rows.Count - 1;
                 UpdateStatus();

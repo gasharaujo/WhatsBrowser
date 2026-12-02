@@ -43,35 +43,54 @@ internal static class FlowOpeningDialog
         return dialog.ShowDialog(owner) == DialogResult.OK ? new FlowOpening(enabled.Checked, text.Text.Trim()) : null;
     }
 
-    public static DialogResult Confirm(IWin32Window owner, string chatTitle, string message)
+    public sealed record Activation(bool SendOpening, bool IncludeLatest);
+
+    public static Activation? Confirm(IWin32Window owner, string chatTitle, string? message)
     {
         using var dialog = CreateWindow("Ativar fluxo");
         var description = new Label
         {
             Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, ForeColor = Ui.Ink,
-            Text = $"Ativar o fluxo em {chatTitle}. Você pode começar enviando a mensagem abaixo.",
+            Text = message is null ? $"Executar o fluxo para novas mensagens em {chatTitle}?"
+                : $"Ativar o fluxo em {chatTitle}. Você pode começar enviando a mensagem abaixo.",
         };
         var preview = new TextBox
         {
             Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
-            Text = message, AccessibleName = "Prévia da mensagem inicial",
+            Text = message ?? "", AccessibleName = "Prévia da mensagem inicial",
         };
+        var includeLatest = new CheckBox { Text = "Processar também a última mensagem interativa recebida", Dock = DockStyle.Fill };
         var footer = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false };
         var send = Ui.Button("Enviar e ativar", primary: true);
         send.DialogResult = DialogResult.Yes;
-        var activate = Ui.Button("Só ativar");
+        var activate = Ui.Button(message is null ? "Ativar" : "Só ativar", primary: message is null);
         activate.DialogResult = DialogResult.No;
         var cancel = Ui.Button("Cancelar");
         cancel.DialogResult = DialogResult.Cancel;
-        footer.Controls.AddRange([send, activate, cancel]);
+        if (message is not null) footer.Controls.Add(send);
+        footer.Controls.AddRange([activate, cancel]);
         var layout = CreateLayout(52);
+        layout.RowCount = 4;
+        layout.RowStyles.Insert(2, new RowStyle(SizeType.Absolute, 31));
+        if (message is null)
+        {
+            dialog.ClientSize = new Size(520, 157);
+            dialog.MinimumSize = new Size(440, 190);
+        }
         layout.Controls.Add(description, 0, 0);
-        layout.Controls.Add(preview, 0, 1);
-        layout.Controls.Add(footer, 0, 2);
+        if (message is not null) layout.Controls.Add(preview, 0, 1);
+        layout.Controls.Add(includeLatest, 0, 2);
+        layout.Controls.Add(footer, 0, 3);
+        includeLatest.CheckedChanged += (_, _) => send.Enabled = !includeLatest.Checked;
         dialog.Controls.Add(layout);
         dialog.CancelButton = cancel;
         dialog.ActiveControl = cancel;
-        return dialog.ShowDialog(owner);
+        return dialog.ShowDialog(owner) switch
+        {
+            DialogResult.Yes => new Activation(true, false),
+            DialogResult.No => new Activation(false, includeLatest.Checked),
+            _ => null,
+        };
     }
 
     private static Form CreateWindow(string title) => new()

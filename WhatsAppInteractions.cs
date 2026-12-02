@@ -5,10 +5,10 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
     public Task<PageResult> ReadAsync(string? messageId = null, Guid? watch = null) =>
         evaluate(new { action = "interaction-read", token = Guid.NewGuid(), id = messageId, watch });
 
-    public async Task<PageResult> UseAsync(InteractiveView view, InteractiveOption option, string value, Func<bool> isCurrent)
+    public async Task<PageResult> UseAsync(InteractiveView view, InteractiveOption option, string value, Func<bool> isCurrent, bool asMenu = false)
     {
         if (!isCurrent()) return Failure("canceled");
-        var result = await evaluate(new { action = "interaction-pick", token = view.Token, option, value });
+        var result = await evaluate(new { action = "interaction-pick", token = view.Token, option, value, asMenu });
         for (var attempt = 0; attempt < 22 && result.State is "interaction-opening" or "interaction-dispatched"; attempt++)
         {
             await Task.Delay(90);
@@ -29,7 +29,7 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
         if (form ? view.Kind != "flow" : view.Kind != "message") return Failure("interaction-none");
 
         if (rule.Action == ReplyAction.MenuItem)
-            return await ChooseMenuItemAsync(view, rule.Reply, isCurrent);
+            return await ChooseMenuItemAsync(view, rule, isCurrent);
 
         var matches = view.Options.Where(option => (rule.Action switch
         {
@@ -43,13 +43,13 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
         return await UseAsync(view, matches[0], rule.Value, isCurrent);
     }
 
-    private async Task<PageResult> ChooseMenuItemAsync(InteractiveView view, string label, Func<bool> isCurrent)
+    private async Task<PageResult> ChooseMenuItemAsync(InteractiveView view, ReplyRule rule, Func<bool> isCurrent)
     {
-        var menus = view.Options.Where(option => option.Kind == "menu").ToArray();
+        var menus = view.Options.Where(option => RuleEngine.MenuTrigger(rule, option)).ToArray();
         if (menus.Length != 1) return Failure(menus.Length == 0 ? "interaction-option-missing" : "interaction-ambiguous");
-        var menu = await UseAsync(view, menus[0], "", isCurrent);
+        var menu = await UseAsync(view, menus[0], "", isCurrent, asMenu: true);
         if (menu.Interaction is not { Kind: "menu" } list) return menu;
-        var matches = list.Options.Where(option => option.Kind == "option" && RuleEngine.SameLabel(option.Label, label)).ToArray();
+        var matches = list.Options.Where(option => option.Kind == "option" && RuleEngine.SameLabel(option.Label, rule.Reply)).ToArray();
         if (matches.Length != 1) return Failure(matches.Length == 0 ? "interaction-option-missing" : "interaction-ambiguous");
         var choice = await UseAsync(list, matches[0], "", isCurrent);
         if (choice.State == "interaction-complete") return choice;
