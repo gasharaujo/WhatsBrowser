@@ -130,4 +130,4 @@ internal sealed class PageResult
 }
 
 internal sealed record IncomingMessage(string Id, string Text, List<InteractiveOption>? Options = null);
-internal sealed record InteractiveView(Guid Token, string Kind, string Title, List<InteractiveOption> Options, string Signature);
+internal sealed record InteractiveView(Guid Token, string Kind, string Title, List<InteractiveOption> Options, string Signature, string Text = "");

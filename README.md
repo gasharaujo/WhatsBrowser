@@ -56,7 +56,7 @@ Na aba **Respostas prontas**, **Salvar resposta** sempre cria uma entrada. Para 
 
 ### Menus, quick replies e WhatsApp Flows
 
-Na aba **Interações**, clique em **Ler conversa**. Selecione uma resposta rápida, abra um menu para escolher um item ou abra um formulário do WhatsApp Flow. A lista acompanha os controles de cada tela. Para preencher um campo, selecione-o, digite o valor e clique em **Preencher**.
+Na aba **Interações**, clique em **Ler conversa** para ver o texto e os controles da última mensagem recebida. Selecione uma resposta rápida, abra um menu para escolher um item ou abra um formulário do WhatsApp Flow. A lista acompanha os controles de cada tela. Para preencher um campo, selecione-o, digite o valor e clique em **Preencher**.
 
 No canvas, escolha uma **Ação** para cada saída. Use **Quick reply**, **Selecionar item do menu**, **Abrir WhatsApp Flow**, **Usar controle do formulário** ou **Preencher campo do formulário**. Informe o rótulo exibido pelo WhatsApp e o valor nos passos de preenchimento. A condição **Opção disponível** permite avaliar o rótulo. Quando o fluxo do canvas abre um formulário, use a próxima entrada para reagir à tela exibida. Para automatizar um menu, deixe um único botão de menu na mensagem.
 

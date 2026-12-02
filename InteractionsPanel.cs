@@ -5,11 +5,17 @@ internal sealed class InteractionsPanel : UserControl
     private readonly Button read = Ui.Button("Ler conversa");
     private readonly Button apply = Ui.Button("Usar seleção", primary: true);
     private readonly Label heading = new() { Dock = DockStyle.Fill, ForeColor = Ui.Ink, Text = "Interações da conversa", AutoEllipsis = true };
+    private readonly TextBox message = new()
+    {
+        Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Visible = false,
+        AccessibleName = "Texto da última mensagem recebida",
+    };
     private readonly ListBox options = new() { Dock = DockStyle.Fill, IntegralHeight = false, AccessibleName = "Controles disponíveis" };
     private readonly TextBox value = new() { Dock = DockStyle.Fill, AccessibleName = "Valor para o campo selecionado", MaxLength = RuleEngine.MaxReply };
-    private readonly Label help = new() { Dock = DockStyle.Fill, ForeColor = Ui.Muted, Text = "Leia a conversa para ver as opções da última mensagem interativa." };
+    private readonly Label help = new() { Dock = DockStyle.Fill, ForeColor = Ui.Muted, Text = "Leia a conversa para ver o texto e as opções da última mensagem recebida." };
     private InteractiveView? view;
     private bool available;
+    private readonly RowStyle messageRow = new(SizeType.Absolute, 0);
 
     public event Func<Task>? ReadRequested;
     public event Func<InteractiveView, InteractiveOption, string, Task>? UseRequested;
@@ -18,8 +24,9 @@ internal sealed class InteractionsPanel : UserControl
     {
         Dock = DockStyle.Fill;
         BackColor = Color.White;
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 1, RowCount = 6 };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 1, RowCount = 7 };
         foreach (var height in new[] { 32, 46, 36 }) layout.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+        layout.RowStyles.Add(messageRow);
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
@@ -27,9 +34,10 @@ internal sealed class InteractionsPanel : UserControl
         layout.Controls.Add(heading, 0, 0);
         layout.Controls.Add(help, 0, 1);
         layout.Controls.Add(read, 0, 2);
-        layout.Controls.Add(options, 0, 3);
-        layout.Controls.Add(value, 0, 4);
-        layout.Controls.Add(apply, 0, 5);
+        layout.Controls.Add(message, 0, 3);
+        layout.Controls.Add(options, 0, 4);
+        layout.Controls.Add(value, 0, 5);
+        layout.Controls.Add(apply, 0, 6);
         Controls.Add(layout);
         options.SelectedIndexChanged += (_, _) => UpdateSelection();
         read.Click += async (_, _) => { if (ReadRequested is { } handler) await handler(); };
@@ -52,6 +60,9 @@ internal sealed class InteractionsPanel : UserControl
         view = current;
         heading.Text = current?.Title ?? "Interações da conversa";
         help.Text = status;
+        message.Text = current?.Text?.ReplaceLineEndings(Environment.NewLine) ?? "";
+        message.Visible = message.Text.Length > 0;
+        messageRow.Height = message.Text.Length > 0 ? 94 : 0;
         options.Items.Clear();
         if (current is not null) options.Items.AddRange(current.Options.Select(option => new Entry(option)).Cast<object>().ToArray());
         value.Clear();

@@ -488,6 +488,7 @@ internal sealed class MainWindow : Form
         "pending" => "O WhatsApp manteve a resposta no campo. O envio não foi confirmado.",
         "interaction-ready" => "Selecione um dos controles exibidos pelo WhatsApp Web.",
         "interaction-none" => "Nenhum controle interativo foi encontrado na conversa aberta.",
+        "interaction-no-options" => "A última mensagem recebida está disponível acima. Nenhum controle interativo foi detectado nela.",
         "interaction-confirm" => "A opção foi escolhida. Confirme o envio na lista de controles.",
         "interaction-filled" => "Valor aplicado ao formulário.",
         "interaction-complete" => "O WhatsApp concluiu a interação.",
