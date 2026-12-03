@@ -3,6 +3,7 @@ namespace WhatsBrowser;
 internal sealed class InteractionsPanel : UserControl
 {
     private readonly Button read = Ui.Button("Ler conversa");
+    private readonly Button simulate = Ui.Button("Simular bloco");
     private readonly Button apply = Ui.Button("Usar seleção", primary: true);
     private readonly Label heading = new() { Dock = DockStyle.Fill, ForeColor = Ui.Ink, Text = "Interações da conversa", AutoEllipsis = true };
     private readonly TextBox message = new()
@@ -18,6 +19,7 @@ internal sealed class InteractionsPanel : UserControl
     private readonly RowStyle messageRow = new(SizeType.Absolute, 0);
 
     public event Func<Task>? ReadRequested;
+    public event Func<Task>? SimulateRequested;
     public event Func<InteractiveView, InteractiveOption, string, Task>? UseRequested;
 
     public InteractionsPanel()
@@ -33,7 +35,9 @@ internal sealed class InteractionsPanel : UserControl
         heading.Font = new Font("Segoe UI", 12, FontStyle.Bold);
         layout.Controls.Add(heading, 0, 0);
         layout.Controls.Add(help, 0, 1);
-        layout.Controls.Add(read, 0, 2);
+        var commands = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty };
+        commands.Controls.AddRange([read, simulate]);
+        layout.Controls.Add(commands, 0, 2);
         layout.Controls.Add(message, 0, 3);
         layout.Controls.Add(options, 0, 4);
         layout.Controls.Add(value, 0, 5);
@@ -41,6 +45,7 @@ internal sealed class InteractionsPanel : UserControl
         Controls.Add(layout);
         options.SelectedIndexChanged += (_, _) => UpdateSelection();
         read.Click += async (_, _) => { if (ReadRequested is { } handler) await handler(); };
+        simulate.Click += async (_, _) => { if (SimulateRequested is { } handler) await handler(); };
         apply.Click += async (_, _) =>
         {
             if (view is { } current && options.SelectedItem is Entry item && UseRequested is { } handler)
@@ -72,7 +77,7 @@ internal sealed class InteractionsPanel : UserControl
     private void UpdateSelection()
     {
         var item = (options.SelectedItem as Entry)?.Option;
-        read.Enabled = available;
+        read.Enabled = simulate.Enabled = available;
         value.Enabled = available && item?.Kind == "field";
         value.PlaceholderText = item?.Kind == "field" ? "Digite o valor que deseja preencher" : "Selecione um campo para digitar";
         apply.Enabled = available && item is not null;

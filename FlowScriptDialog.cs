@@ -3,12 +3,7 @@ namespace WhatsBrowser;
 internal sealed class FlowScriptDialog : Form
 {
     private readonly CheckBox enabled = new() { Text = "Usar script completo neste bloco", Dock = DockStyle.Fill };
-    private readonly TextBox code = new()
-    {
-        Dock = DockStyle.Fill, Multiline = true, AcceptsReturn = true, AcceptsTab = true, WordWrap = false,
-        Font = new Font("Consolas", 11), ScrollBars = ScrollBars.Both, MaxLength = RuleEngine.MaxScript,
-        AccessibleName = "Código JavaScript",
-    };
+    private readonly JavaScriptEditor code;
 
     public FlowScriptDialog(FlowStage stage, bool full)
     {
@@ -18,8 +13,7 @@ internal sealed class FlowScriptDialog : Form
         MinimumSize = new Size(550, 390);
         Font = new Font("Segoe UI", 10);
         BackColor = Color.White;
-        code.Text = (full ? stage.FullScript : stage.PreScript)?.ReplaceLineEndings(Environment.NewLine) ?? "";
-        code.PlaceholderText = full ? """send("Olá!");""" : """setvar("nome", Message.trim());""";
+        code = new JavaScriptEditor((full ? stage.FullScript : stage.PreScript) ?? "");
         enabled.Checked = full;
         if (full && stage.FullScript is null)
             enabled.Text = "Ativar script completo ao aplicar";
@@ -27,8 +21,10 @@ internal sealed class FlowScriptDialog : Form
         {
             Dock = DockStyle.Fill, ForeColor = Ui.Muted,
             Text = "Globais  Message   options   fields\n" +
-                """Ações  send("texto")   menu(1)   flow({Nome: "Ana"})""" + "\n" +
-                """Variáveis  setvar("pessoa", {nome: "Ana"}) → {{pessoa[nome]}} nas saídas""",
+                """Ações  send("texto")   menu(1)   sleep(2)""" + "\n" +
+                """Formulário  flow() avança. flow({Nome: "Ana"}) ou flow("Ana", "resposta 2") preenchem.""" + "\n" +
+                """Variáveis  setvar("pessoa", {nome: "Ana"}) → {{pessoa[nome]}} nas saídas""" + "\n" +
+                "Ctrl+Espaço abre as sugestões. Use as setas e Enter ou Tab para escolher.",
         };
         var apply = Ui.Button("Aplicar", primary: true);
         var cancel = Ui.Button("Cancelar");
@@ -37,9 +33,19 @@ internal sealed class FlowScriptDialog : Form
         CancelButton = cancel;
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false };
         buttons.Controls.AddRange([apply, cancel]);
+        var limit = new Label { AutoSize = true, ForeColor = Ui.Alert, Margin = new Padding(4, 8, 0, 0) };
+        buttons.Controls.Add(limit);
+        void CheckLength()
+        {
+            apply.Enabled = full && !enabled.Checked || code.TextLength <= RuleEngine.MaxScript;
+            limit.Text = apply.Enabled ? "" : $"Limite de {RuleEngine.MaxScript:N0} caracteres";
+        }
+        code.TextChanged += (_, _) => CheckLength();
+        enabled.CheckedChanged += (_, _) => CheckLength();
+        CheckLength();
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new Padding(12) };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, full ? 32 : 0));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 107));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
         if (full) layout.Controls.Add(enabled, 0, 0);

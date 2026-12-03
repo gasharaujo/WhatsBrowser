@@ -97,16 +97,20 @@ internal sealed class WhatsAppSender(Func<object, Task<PageResult>> evaluate, Fu
     private async Task<bool> DispatchSendAsync(PageResult target, Func<bool> isCurrent)
     {
         if (target.State == "click-target" && target.X is { } x && target.Y is { } y)
-        {
-            await dispatch("Input.dispatchMouseEvent", new { type = "mouseMoved", x, y });
-            if (!isCurrent()) return false;
-            await dispatch("Input.dispatchMouseEvent", new { type = "mousePressed", x, y, button = "left", buttons = 1, clickCount = 1 });
-            await dispatch("Input.dispatchMouseEvent", new { type = "mouseReleased", x, y, button = "left", buttons = 0, clickCount = 1 });
-            return true;
-        }
+            return await ClickAsync(dispatch, x, y, isCurrent);
         if (target.State != "enter-target") return false;
         await dispatch("Input.dispatchKeyEvent", new { type = "rawKeyDown", key = "Enter", code = "Enter", windowsVirtualKeyCode = 13, nativeVirtualKeyCode = 13 });
         await dispatch("Input.dispatchKeyEvent", new { type = "keyUp", key = "Enter", code = "Enter", windowsVirtualKeyCode = 13, nativeVirtualKeyCode = 13 });
+        return true;
+    }
+
+    internal static async Task<bool> ClickAsync(Func<string, object, Task> dispatch, double x, double y, Func<bool> isCurrent)
+    {
+        if (!isCurrent()) return false;
+        await dispatch("Input.dispatchMouseEvent", new { type = "mouseMoved", x, y });
+        if (!isCurrent()) return false;
+        await dispatch("Input.dispatchMouseEvent", new { type = "mousePressed", x, y, button = "left", buttons = 1, clickCount = 1 });
+        await dispatch("Input.dispatchMouseEvent", new { type = "mouseReleased", x, y, button = "left", buttons = 0, clickCount = 1 });
         return true;
     }
 
@@ -127,7 +131,10 @@ internal sealed class PageResult
     public List<PrintMessage>? Messages { get; init; }
     public PrintFrame? Frame { get; init; }
     public InteractiveView? Interaction { get; init; }
+    public FlowFrameLocation? FlowFrame { get; init; }
 }
 
 internal sealed record IncomingMessage(string Id, string Text, List<InteractiveOption>? Options = null);
-internal sealed record InteractiveView(Guid Token, string Kind, string Title, List<InteractiveOption> Options, string Signature, string Text = "");
+internal sealed record InteractiveView(Guid Token, string Kind, string Title, List<InteractiveOption> Options,
+    string Signature, string Text = "", string? FrameSignature = null);
+internal sealed record FlowFrameLocation(int[] Path, string Origin);

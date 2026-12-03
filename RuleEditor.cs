@@ -29,6 +29,7 @@ internal sealed class RuleEditor : UserControl
     private static readonly ReplyAction[] Actions = [ReplyAction.Text, ReplyAction.SelectOption, ReplyAction.None];
     private static readonly string[] ActionNames = ["Enviar texto", "Selecionar opção", "Não enviar"];
     private readonly string directory;
+    private readonly ReplyFlow? scratchContext;
     private readonly ComboBox flowPicker = Picker("Fluxo selecionado");
     private readonly ComboBox stagePicker = Picker("Entrada selecionada");
     private readonly ComboBox branchPicker = Picker("Condição selecionada");
@@ -69,30 +70,42 @@ internal sealed class RuleEditor : UserControl
     private bool dirty;
 
     public event EventHandler? Changed;
+    public event EventHandler? CanvasExpandedChanged;
+    public bool CanvasExpanded { get; private set; }
+    public Guid SelectedStageId => selected;
     public ReplyFlow Snapshot => flow.Copy();
     private FlowStage Active => flow.Stages.First(stage => stage.Id == selected);
+    internal FlowStage BlockSnapshot => Active with { Branches = [..Active.Branches] };
 
-    public RuleEditor(string directory)
+    public RuleEditor(string directory) : this(directory, null, null) { }
+
+    internal RuleEditor(ReplyFlow context, FlowStage? draft) : this("", context, draft) { }
+
+    private RuleEditor(string directory, ReplyFlow? context, FlowStage? draft)
     {
         this.directory = directory;
+        scratchContext = context;
         Dock = DockStyle.Fill;
         BackColor = Color.White;
         ForeColor = Ui.Ink;
         op.Items.AddRange(OperatorNames);
         action.Items.AddRange(ActionNames);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6, Margin = Padding.Empty };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, context is null ? 40 : 0));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, context is null ? 38 : 0));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, context is null ? 40 : 0));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(inspectorHeight);
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 25));
-        layout.Controls.Add(BuildFlowBar(), 0, 0);
-        var settings = Row(ActionButton("Mensagem inicial…", EditOpeningMessage), openingStatus, normalize);
-        settings.Padding = new Padding(7, 0, 4, 0);
-        layout.Controls.Add(settings, 0, 1);
-        layout.Controls.Add(BuildCanvasBar(), 0, 2);
-        layout.Controls.Add(canvas, 0, 3);
+        if (context is null)
+        {
+            layout.Controls.Add(BuildFlowBar(), 0, 0);
+            var settings = Row(ActionButton("Mensagem inicial…", EditOpeningMessage), openingStatus, normalize);
+            settings.Padding = new Padding(7, 0, 4, 0);
+            layout.Controls.Add(settings, 0, 1);
+            layout.Controls.Add(BuildCanvasBar(), 0, 2);
+        }
+        layout.Controls.Add(context is null ? BuildCanvas() : canvas, 0, 3);
         inspector = BuildInspector();
         layout.Controls.Add(inspector, 0, 4);
         note.Padding = new Padding(9, 2, 0, 0);
@@ -100,9 +113,13 @@ internal sealed class RuleEditor : UserControl
         Controls.Add(layout);
 
         string? loadError = null;
-        try { library = FlowLibrary.Load(directory); }
-        catch (Exception ex) { loadError = $"Falha ao ler os fluxos. {ex.Message}"; }
-        OpenActive();
+        if (context is null)
+        {
+            try { library = FlowLibrary.Load(directory); }
+            catch (Exception ex) { loadError = $"Falha ao ler os fluxos. {ex.Message}"; }
+            OpenActive();
+        }
+        else LoadScratch(draft ?? new FlowStage(Guid.NewGuid(), "Bloco de simulação", 70, 75, [], WaitForInput: true));
         if (loadError is not null) note.Text = loadError;
         flowPicker.SelectionChangeCommitted += (_, _) => SwitchFlow();
         stagePicker.SelectionChangeCommitted += (_, _) =>
@@ -141,6 +158,14 @@ internal sealed class RuleEditor : UserControl
             MarkDirty();
         };
         canvas.StageSelected += (id, index) => SelectStage(id, index);
+        canvas.CopyRequested += () => CopySelectedBlock();
+        if (context is null) canvas.PasteRequested += PasteBlock;
+        canvas.BackgroundClicked += () =>
+        {
+            if (!showInspector) return;
+            showInspector = false;
+            LayoutInspector();
+        };
         canvas.StageMoved += (id, point) =>
         {
             var stage = flow.Stages.First(item => item.Id == id);
@@ -158,6 +183,59 @@ internal sealed class RuleEditor : UserControl
         canvas.WaitToggled += id => { SelectStage(id); waitForInput.Checked = !waitForInput.Checked; };
         canvas.ScriptRequested += (id, full) => { SelectStage(id); EditScript(full); };
         canvas.PortMoved += MovePort;
+    }
+
+    internal void LoadScratch(FlowStage source)
+    {
+        if (scratchContext is not { } context) return;
+        var block = FlowBlockClipboard.Duplicate(source, context.Stages.Select(stage => stage.Id), new Point(70, 75));
+        flow = new ReplyFlow(3, block.Id, context.NormalizeInput, [block]);
+        SelectStage(block.Id);
+        canvas.Fit();
+        note.Text = "";
+        Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    internal void FocusCanvas() => canvas.Focus();
+
+    internal bool CopySelectedBlock()
+    {
+        try
+        {
+            FlowBlockClipboard.Copy(BlockSnapshot);
+            note.Text = "Bloco copiado. Use Ctrl+V no canvas.";
+            return true;
+        }
+        catch (Exception)
+        {
+            note.Text = "Não foi possível copiar o bloco. Tente novamente.";
+            return false;
+        }
+    }
+
+    private void PasteBlock()
+    {
+        try
+        {
+            if (FlowBlockClipboard.Read() is not { } source)
+            {
+                note.Text = "Copie um bloco do WhatsBrowser para colar no canvas.";
+                return;
+            }
+            if (flow.Stages.Count >= RuleEngine.MaxStages ||
+                flow.Stages.Sum(stage => stage.Branches.Count) + source.Branches.Count > RuleEngine.MaxBranches)
+            {
+                note.Text = "O fluxo atingiria o limite de blocos ou saídas ao colar.";
+                return;
+            }
+            var copy = FlowBlockClipboard.Duplicate(source, flow.Stages.Select(stage => stage.Id), canvas.NewStagePoint(source));
+            flow.Stages.Add(copy);
+            MarkDirty();
+            SelectStage(copy.Id, locate: true);
+            note.Text = "Bloco colado. Salve o fluxo para manter a cópia.";
+        }
+        catch (InvalidDataException ex) { note.Text = ex.Message; }
+        catch (Exception) { note.Text = "Não foi possível colar o bloco. Tente novamente."; }
     }
 
     private static ComboBox Picker(string name) => new()
@@ -237,6 +315,9 @@ internal sealed class RuleEditor : UserControl
             Present();
         });
         actions.Items.Add("Excluir entrada", null, (_, _) => DeleteStage());
+        actions.Items.Add(new ToolStripSeparator());
+        actions.Items.Add(new ToolStripMenuItem("Copiar bloco", null, (_, _) => CopySelectedBlock()) { ShortcutKeyDisplayString = "Ctrl+C" });
+        actions.Items.Add(new ToolStripMenuItem("Colar bloco", null, (_, _) => PasteBlock()) { ShortcutKeyDisplayString = "Ctrl+V" });
         more.Click += (_, _) =>
         {
             actions.Items[0].Enabled = flow.StartStageId != selected;
@@ -246,7 +327,52 @@ internal sealed class RuleEditor : UserControl
         more.Disposed += (_, _) => actions.Dispose();
         var properties = Ui.Button("Propriedades");
         properties.Click += (_, _) => { showInspector = !showInspector; LayoutInspector(); };
-        return PickerRow(stagePicker, Row(ActionButton("+ Bloco", () => AddStage(false)), fit, properties, more));
+        var expand = Ui.Button("⛶");
+        expand.AutoSize = false;
+        expand.Size = new Size(36, 30);
+        expand.Padding = Padding.Empty;
+        var tip = new ToolTip();
+        void UpdateExpand()
+        {
+            expand.Text = CanvasExpanded ? "↙" : "⛶";
+            expand.AccessibleName = CanvasExpanded ? "Restaurar layout do canvas" : "Maximizar canvas";
+            tip.SetToolTip(expand, expand.AccessibleName);
+        }
+        expand.Click += (_, _) =>
+        {
+            CanvasExpanded = !CanvasExpanded;
+            UpdateExpand();
+            CanvasExpandedChanged?.Invoke(this, EventArgs.Empty);
+        };
+        expand.Disposed += (_, _) => tip.Dispose();
+        UpdateExpand();
+        return PickerRow(stagePicker, Row(ActionButton("+ Bloco", () => AddStage(false)), fit, properties, expand, more));
+    }
+
+    private Control BuildCanvas()
+    {
+        var surface = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        surface.Controls.Add(canvas);
+        var align = ActionButton("Alinhar blocos", () =>
+        {
+            var positions = canvas.ArrangeBlocks();
+            for (var i = 0; i < flow.Stages.Count; i++)
+            {
+                var stage = flow.Stages[i];
+                if (positions.TryGetValue(stage.Id, out var position))
+                    flow.Stages[i] = stage with { X = position.X, Y = position.Y };
+            }
+            Present();
+            canvas.Fit();
+            MarkDirty(affectsRules: false);
+        });
+        var tip = new ToolTip();
+        tip.SetToolTip(align, "Organizar pelas conexões. Segure Shift ao arrastar para encaixar na grade.");
+        align.Disposed += (_, _) => tip.Dispose();
+        align.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        surface.Controls.Add(align);
+        surface.Layout += (_, _) => align.Location = new Point(Math.Max(4, surface.ClientSize.Width - align.Width - 9), 7);
+        return surface;
     }
 
     private TableLayoutPanel BuildInspector()
@@ -286,7 +412,7 @@ internal sealed class RuleEditor : UserControl
         fields.Controls.Add(valueLabel, 0, 7);
         fields.Controls.Add(fieldValue, 1, 7);
         fields.SetColumnSpan(fieldValue, 2);
-        RowField(8, "Destino", nextPicker, Row(newTarget));
+        RowField(8, "Destino", nextPicker, scratchContext is null ? Row(newTarget) : null);
         return fields;
     }
 
@@ -298,12 +424,15 @@ internal sealed class RuleEditor : UserControl
         stagePicker.SelectedItem = Active;
         nextPicker.Items.Clear();
         nextPicker.Items.Add(new Target(null, "Finalizar e voltar ao início"));
-        foreach (var stage in flow.Stages) nextPicker.Items.Add(new Target(stage.Id, stage.Name));
+        foreach (var stage in flow.Stages.Concat(scratchContext?.Stages ?? []))
+            nextPicker.Items.Add(new Target(stage.Id, stage.Name));
         var target = Active.FullScript is not null ? Active.FullScriptTarget : branch?.NextStageId;
-        nextPicker.SelectedIndex = target is { } next ? flow.Stages.FindIndex(stage => stage.Id == next) + 1 : 0;
+        nextPicker.SelectedIndex = target is { } next
+            ? Math.Max(0, nextPicker.Items.Cast<Target>().ToList().FindIndex(item => item.Id == next))
+            : 0;
     }
 
-    private void Present() => canvas.Present(flow, selected, branchIndex);
+    private void Present() => canvas.Present(flow, selected, branchIndex, scratchContext?.Stages);
 
     private void LayoutInspector()
     {
@@ -357,6 +486,7 @@ internal sealed class RuleEditor : UserControl
 
     private void SelectStage(Guid id, int index = 0, bool locate = false)
     {
+        showInspector = true;
         selected = id;
         canvas.CancelConnection();
         updating = true;
@@ -543,8 +673,8 @@ internal sealed class RuleEditor : UserControl
     private void MarkDirty(bool affectsRules = true)
     {
         dirty = true;
-        note.Text = "Alterações pendentes de salvar.";
-        if (affectsRules) Changed?.Invoke(this, EventArgs.Empty);
+        note.Text = scratchContext is null ? "Alterações pendentes de salvar." : "Rascunho atualizado. Use Copiar bloco para levar ao canvas.";
+        if (affectsRules || scratchContext is not null) Changed?.Invoke(this, EventArgs.Empty);
     }
 
     private void RefreshFlows()

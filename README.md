@@ -38,7 +38,9 @@ Clique em um conector de saída e depois no bloco de destino para ligar os dois.
 
 **Esperar entrada** define se o bloco de destino aguarda uma nova mensagem ou a próxima tela de formulário. Desmarque a opção para usar a entrada atual ao chegar ao bloco. Se o bloco inicial estiver desmarcado, ele roda ao iniciar a automação. **Finalizar e voltar ao início** encerra o caminho atual.
 
-Arraste os títulos para mover os blocos e o fundo para navegar. Use a roda para alterar o zoom, **Enquadrar** para ver o conjunto e **Propriedades** para recolher o painel. **Testar** aceita uma mensagem por linha e mostra as ações que seriam executadas.
+Arraste os títulos para mover os blocos e segure **Shift** para encaixá-los na grade. **Alinhar blocos** organiza o canvas pelas conexões. Arraste o fundo para navegar ou clique nele para recolher as propriedades. Use a roda para alterar o zoom e **Enquadrar** para ver o conjunto. **Maximizar canvas** (⛶) ocupa a área do WhatsApp na janela. Clique no botão novamente para restaurar o painel. **Testar** aceita uma mensagem por linha e mostra as ações que seriam executadas.
+
+Selecione um bloco no canvas e use **Ctrl+C** para copiar e **Ctrl+V** para colar. A cópia tem seu próprio identificador e conserva os destinos que existem no fluxo onde foi colada. Você também pode copiar e colar pelo menu **⋯** do canvas.
 
 ### Scripts no canvas
 
@@ -47,8 +49,11 @@ Arraste os títulos para mover os blocos e o fundo para navegar. Use a roda para
 O script recebe `Message` com o texto original, `options` com pares `[rótulo, descrição]` ou listas `[rótulo]` e `fields` com os nomes e tipos dos campos da tela atual. Os nomes vêm dos controles exibidos no WhatsApp.
 
 - `send("texto")` envia uma mensagem na conversa da automação.
-- `menu(1)` ou `munu(1)` seleciona a primeira opção do quick reply ou da lista.
+- `menu(2)` ou `munu(2)` escolhe a segunda opção. Se for uma lista, a automação a abre e confirma a escolha quando o WhatsApp apresenta um botão de confirmação.
+- `flow()` preserva os valores dos campos e aciona o botão de avanço. Na tela de confirmação, também usa **Enviar**.
+- `sleep(2)` pausa por dois segundos entre as ações. Aceita frações de segundo, como `sleep(0.5)`. A simulação mostra a pausa prevista.
 - `flow({Nome: "Ana"})` preenche o campo e usa o botão de avanço ou envio quando ele pode ser identificado.
+- `flow("Ana", "resposta 2")` preenche os campos na ordem em que aparecem na tela atual. Aceita textos, números e valores booleanos. Campos após a última resposta mantêm seus valores.
 - `setvar("pedido", {cliente: {nome: "Ana"}})` disponibiliza `{{pedido[cliente][nome]}}` no texto, nas condições e na seleção de opção. As variáveis duram até o fim da execução.
 
 O JavaScript também pode usar `input` para ler o texto tratado. Ao retornar um texto com `return`, ele vira a entrada das condições no script pré-saída ou do próximo bloco que reutilizar a entrada.
@@ -71,13 +76,41 @@ entrada.normalize("NFD")
 
 Na aba **Respostas prontas**, **Salvar resposta** sempre cria uma entrada. Para editar, selecione o título, altere os campos e clique em **Atualizar**. Com uma conversa aberta, clique em **Enviar** para enviar a mensagem. A barra inferior informa se a mensagem apareceu na conversa ou se a confirmação está pendente. Um rascunho diferente é preservado.
 
+### Web
+
+Abra **Web** para navegar, pesquisar na barra de endereço e abrir abas com **+**. A barra de favoritos fica abaixo do endereço. Clique na estrela para salvar a página em uma pasta. Clique com o botão direito na barra para criar uma pasta. Na aba **Favoritos**, use **Nova pasta** para criar também subpastas e **Editar / mover** para reorganizar. O app restaura as abas abertas e a última selecionada.
+
+| Atalho | Ação |
+| --- | --- |
+| Ctrl+L ou F6 | Selecionar o endereço |
+| Ctrl+T / Ctrl+W | Abrir / fechar aba |
+| Ctrl+Shift+T | Reabrir aba fechada na sessão |
+| Ctrl+Tab / Ctrl+Shift+Tab | Alternar abas |
+| Ctrl+1 a Ctrl+9 | Ir a uma aba. Ctrl+9 vai à última |
+| Alt+← / Alt+→ | Voltar / avançar |
+| Ctrl+R / Ctrl+Shift+R | Recarregar / recarregar sem cache |
+| Ctrl+F | Buscar na página |
+| Ctrl+D | Adicionar ou editar favorito |
+| Ctrl+Shift+B | Mostrar ou ocultar a barra de favoritos |
+| Ctrl+Shift+O | Organizar favoritos |
+
+A aba Web usa Chromium pelo WebView2 e tem um perfil de navegação separado. Ao abrir **Web** ou maximizar o canvas, a automação do WhatsApp é pausada. Volte à conversa para ativá-la de novo.
+
 ### Menus, quick replies e WhatsApp Flows
 
 Na aba **Interações**, clique em **Ler conversa** para ver o texto e os controles da última mensagem recebida. Selecione uma resposta rápida, abra um menu para escolher um item ou abra um formulário do WhatsApp Flow. A lista acompanha os controles de cada tela. Para preencher um campo, selecione-o, digite o valor e clique em **Preencher**.
 
+Clique em **Simular bloco** para editar um bloco de teste com a mensagem recebida ou com o formulário aberto. O app salva o rascunho automaticamente e o restaura ao reabrir. **Carregar do fluxo** copia um bloco existente para o rascunho. **Copiar bloco** permite colá-lo com **Ctrl+V** no canvas.
+
+A aba **Resultado** mostra a saída, o destino e as ações previstas. A aba **Console** mostra `console.log`, `console.info`, `console.warn` e `console.error`. Com a automação pausada, o simulador abre menus e formulários reconhecidos para ler seus itens e campos. Se a leitura demorar, o simulador avisa e roda com a última captura disponível.
+
+Na janela do bloco de teste, **Simular bloco** mostra o resultado previsto. **Executar no WhatsApp** aplica as ações desse bloco na conversa aberta e mostra o resultado em **Resultado**. Se o automático estiver ativo, ele é pausado antes da execução manual.
+
+Os editores de script do canvas e do simulador destacam a sintaxe JavaScript. Use **Ctrl+Espaço** para abrir as sugestões e **Enter** ou **Tab** para selecionar uma delas.
+
 No canvas, **Selecionar opção** aceita número ou rótulo em quick replies, menus e formulários. A condição **Opção disponível** avalia o rótulo exibido. Para preencher formulários, use `flow({...})` no script de um bloco.
 
-As ações dependem dos controles exibidos pelo WhatsApp Web. Quando um formulário abre em um quadro isolado, complete-o diretamente no painel do WhatsApp Web.
+O script recebe em `options` os itens da lista ou as respostas rápidas. `fields` reúne os nomes e tipos dos campos da tela atual. A automação também pode preencher campos e avançar em formulários exibidos em um quadro separado, quando os controles são identificados.
 
 ### Print da conversa
 

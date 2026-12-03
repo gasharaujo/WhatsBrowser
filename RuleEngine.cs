@@ -42,15 +42,20 @@ public sealed record ReplyFlow(int Version, Guid StartStageId, bool NormalizeInp
     public ReplyFlow Copy() => this with { Stages = Stages.Select(stage => stage with { Branches = [..stage.Branches] }).ToList() };
 }
 
-public sealed record ScriptCommand(string Kind, string? Text = null, int Index = 0, JsonElement Values = default)
+public sealed record ScriptCommand(string Kind, string? Text = null, int Index = 0, JsonElement Values = default, double Seconds = 0)
 {
     public string Display => Kind switch
     {
         "send" => Text ?? "",
         "menu" => $"Selecionar opção {Index}",
+        "sleep" => $"Esperar {Seconds:G} s",
+        "flow" when RuleEngine.FlowAdvanceOnly(Values) => "Avançar formulário",
+        "flow" when Values.ValueKind == JsonValueKind.Array => "Responder formulário por ordem",
         _ => "Responder formulário",
     };
 }
+
+public sealed record ScriptLog(string Level, string Text);
 
 public sealed record FlowStep(FlowStage Stage, ReplyRule? Branch, FlowStage Next, string Input, string? ScriptOutput = null)
 {
@@ -76,22 +81,22 @@ public sealed class FlowRun
         Current = stages[flow.StartStageId];
     }
 
-    public FlowStep Evaluate(string message, IReadOnlyList<InteractiveOption>? options = null)
-        => EvaluateInput(message, Normalize(message), options);
+    public FlowStep Evaluate(string message, IReadOnlyList<InteractiveOption>? options = null, List<ScriptLog>? trace = null)
+        => EvaluateInput(message, Normalize(message), options, trace);
 
     internal string Normalize(string message) => flow.NormalizeInput ? RuleEngine.Preprocess(message) : message;
 
-    internal FlowStep EvaluateInput(string message, string input, IReadOnlyList<InteractiveOption>? options)
+    internal FlowStep EvaluateInput(string message, string input, IReadOnlyList<InteractiveOption>? options, List<ScriptLog>? trace = null)
     {
         var commands = new List<ScriptCommand>();
         if (Current.PreScript.Length > 0)
-            input = RunScript(Current.PreScript, message, input, options, commands) ?? input;
+            input = RunScript(Current.PreScript, message, input, options, commands, trace) ?? input;
         var branch = Current.FullScript is not null
             ? new ReplyRule("Script completo", RuleOperator.Any, "", "", Current.FullScriptTarget, ReplyAction.None)
             : RuleEngine.FindMatch(Current.Branches.Select(Resolve), input, flow.NormalizeInput, options);
         var next = branch is null ? Current : stages[branch.NextStageId ?? flow.StartStageId];
         var script = Current.FullScript ?? (branch?.Action == ReplyAction.Script ? branch.Reply : "");
-        var output = script.Length > 0 ? RunScript(script, message, input, options, commands, branch?.Action == ReplyAction.Script) : null;
+        var output = script.Length > 0 ? RunScript(script, message, input, options, commands, trace, branch?.Action == ReplyAction.Script) : null;
         var step = new FlowStep(Current, branch, next, input, output);
         step.Commands.AddRange(commands);
         return step;
@@ -133,7 +138,7 @@ public sealed class FlowRun
     }
 
     private string? RunScript(string source, string message, string input, IReadOnlyList<InteractiveOption>? options,
-        List<ScriptCommand> commands, bool legacy = false)
+        List<ScriptCommand> commands, List<ScriptLog>? trace, bool legacy = false)
     {
         try
         {
@@ -147,14 +152,15 @@ public sealed class FlowRun
                 settings.Constraints.RegexTimeout = TimeSpan.FromMilliseconds(50);
             });
             var controls = options ?? [];
-            var choices = controls.Where(option => option.Kind is "button" or "option" or "flow")
+            var choiceKind = controls.Any(option => option.Kind == "option") ? "option" : "button";
+            var choices = controls.Where(option => option.Kind == choiceKind)
                 .Select(option => string.IsNullOrWhiteSpace(option.Description) ? new[] { option.Label } : new[] { option.Label, option.Description });
-            var fields = controls.Where(option => option.Field is not null && option.FieldType is not null)
-                .GroupBy(option => option.Field!, StringComparer.Ordinal)
+            var fields = RuleEngine.FlowFields(controls)
                 .ToDictionary(group => group.Key, group => group.First().FieldType!, StringComparer.Ordinal);
             engine.SetValue("message", message).SetValue("input", input)
                 .SetValue("optionsJson", legacy ? JsonSerializer.Serialize(controls, ScriptJson) : JsonSerializer.Serialize(choices))
                 .SetValue("fieldsJson", JsonSerializer.Serialize(fields))
+                .SetValue("captureLogs", trace is not null)
                 .SetValue("variablesJson", variables.GetRawText());
             var result = engine.Evaluate("""
                 (() => {
@@ -164,6 +170,23 @@ public sealed class FlowRun
                     const stringify = JSON.stringify;
                     const parse = JSON.parse;
                     const commands = [];
+                    const logs = [];
+                    let loggedChars = 0;
+                    function format(value) {
+                        if (typeof value === "string") return value;
+                        if (typeof value === "bigint") return value.toString() + "n";
+                        try { return stringify(value) ?? String(value); }
+                        catch { return "[valor não serializável]"; }
+                    }
+                    function logger(level) {
+                        return (...args) => {
+                            if (!captureLogs || logs.length >= 150 || loggedChars >= 12000) return;
+                            const text = args.map(format).join(" ").slice(0, Math.min(1000, 12000 - loggedChars));
+                            loggedChars += text.length;
+                            logs.push({ level, text });
+                        };
+                    }
+                    const console = Object.freeze({ log: logger("log"), info: logger("info"), warn: logger("warn"), error: logger("error") });
                     const queue = command => {
                         if (commands.length >= 24) throw new RangeError("Limite de ações do script atingido.");
                         commands.push(command);
@@ -176,25 +199,46 @@ public sealed class FlowRun
                         if (!Number.isInteger(index) || index < 1 || index > 100) throw new TypeError("A primeira opção em menu é 1.");
                         queue({ kind: "menu", index });
                     };
-                    const flow = values => {
-                        if (!values || typeof values !== "object" || Array.isArray(values)) throw new TypeError("Use flow com um objeto de campos.");
+                    const sleep = seconds => {
+                        if (!Number.isFinite(seconds) || seconds < 0 || seconds > 4294967)
+                            throw new TypeError("Use sleep com um número válido de segundos, maior ou igual a zero.");
+                        queue({ kind: "sleep", seconds });
+                    };
+                    const flow = (...answers) => {
+                        const first = answers[0];
+                        const byName = answers.length === 1 && first && typeof first === "object" && !Array.isArray(first);
+                        if (!byName && !answers.every(value =>
+                            typeof value === "string" || typeof value === "boolean" || Number.isFinite(value)))
+                            throw new TypeError('Use flow(), flow({Nome: "Ana"}) ou flow("resposta 1", "resposta 2").');
+                        const values = byName ? first : answers;
                         queue({ kind: "flow", values: parse(stringify(values)) });
                     };
                     const setvar = (name, value) => {
                         if (typeof name !== "string" || !/^[A-Za-z_$][\w$]{0,59}$/.test(name)) throw new TypeError("Nome de variável inválido.");
                         variables[name] = value;
                     };
-                    const output = (function (Message, options, fields, send, menu, munu, flow, setvar, input, message, variables) {
-                        "use strict";
+                    let output, error;
+                    try {
+                        output = (function (Message, options, fields, send, menu, munu, flow, sleep, setvar, input, message, variables, console) {
+                            "use strict";
                 """ + "\n" + source + "\n" + """
-                    })(message, options, fields, send, menu, menu, flow, setvar, input, message, variables);
-                    if (output !== undefined && typeof output !== "string")
-                        throw new TypeError("Use return com um texto ou deixe sem retorno.");
-                    return stringify([output ?? null, variables, commands]);
+                        })(message, options, fields, send, menu, menu, flow, sleep, setvar, input, message, variables, console);
+                        if (output !== undefined && typeof output !== "string")
+                            throw new TypeError("Use return com um texto ou deixe sem retorno.");
+                        output = stringify([output ?? null, variables, commands]);
+                    } catch (reason) {
+                        output = null;
+                        error = String(reason).slice(0, 1800);
+                    }
+                    return stringify([output ?? null, logs, error ?? null]);
                 })()
                 """).AsString();
-            if (result.Length > 32_768) throw new InvalidOperationException("O script excedeu o limite de dados da sessão.");
-            using var parsed = JsonDocument.Parse(result);
+            using var envelope = JsonDocument.Parse(result);
+            if (trace is not null) trace.AddRange(envelope.RootElement[1].Deserialize<List<ScriptLog>>(ScriptJson)!);
+            if (envelope.RootElement[2].GetString() is { } error) throw new InvalidOperationException(error);
+            var outputData = envelope.RootElement[0].GetString()!;
+            if (outputData.Length > 32_768) throw new InvalidOperationException("O script excedeu o limite de dados da sessão.");
+            using var parsed = JsonDocument.Parse(outputData);
             var output = parsed.RootElement[0].GetString();
             if (output?.Length > RuleEngine.MaxMatch) throw new InvalidOperationException("O texto retornado pelo script é longo demais.");
             var nextVariables = parsed.RootElement[1];
@@ -328,6 +372,13 @@ public static class RuleEngine
 
     internal static bool SameLabel(string left, string right) => Fold(left) == Fold(right);
 
+    internal static bool FlowAdvanceOnly(JsonElement values) =>
+        values.ValueKind == JsonValueKind.Array && values.GetArrayLength() == 0;
+
+    internal static IEnumerable<IGrouping<string, InteractiveOption>> FlowFields(IEnumerable<InteractiveOption> options) =>
+        options.Where(option => option.Field is not null && option.FieldType is not null)
+            .GroupBy(option => option.Field!, StringComparer.Ordinal);
+
     internal static string OutputLabel(ReplyRule rule) => rule.Action switch
     {
         ReplyAction.Text => rule.Reply,
@@ -443,6 +494,18 @@ public static class FlowFormat
     }
 
     public static void Save(string path, ReplyFlow flow) => LocalJson.Write(path, flow);
+
+    internal static FlowStage ValidateBlock(FlowStage? source)
+    {
+        if (source?.Branches is null || source.Branches.Count > RuleEngine.MaxBranchesPerStage ||
+            source.Branches.Any(branch => branch is null))
+            throw new InvalidDataException("Os dados não representam um bloco válido.");
+        var stages = new List<FlowStage> { source };
+        foreach (var id in source.Branches.Select(branch => branch.NextStageId).Append(source.FullScriptTarget).Distinct())
+            if (id is { } target && target != source.Id) stages.Add(new FlowStage(target, "Destino", 0, 0, []));
+        Upgrade(new ReplyFlow(3, source.Id, false, stages));
+        return source;
+    }
 }
 
 internal static class LocalJson
@@ -452,6 +515,10 @@ internal static class LocalJson
         WriteIndented = true,
         Converters = { new JsonStringEnumConverter(allowIntegerValues: false) },
     };
+
+    public static string Serialize<T>(T value) => JsonSerializer.Serialize(value, Options);
+
+    public static T? Deserialize<T>(string value) => JsonSerializer.Deserialize<T>(value, Options);
 
     public static T? Read<T>(string path, int megabytes)
     {

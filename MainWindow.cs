@@ -25,17 +25,22 @@ internal sealed class MainWindow : Form
     private readonly InteractionsPanel interactionsPanel = new();
     private readonly WhatsAppSender sender;
     private readonly WhatsAppInteractions interactions;
+    private readonly WhatsAppBlockActions blockActions;
     private readonly string script;
+    private readonly WhatsAppFlowFrames flowFrames;
     private MatchSession? session;
     private bool ready;
     private bool busy;
     private bool closing;
+    private bool whatsAppHidden;
+    private readonly SimulationDraftStore simulationDrafts;
 
     public MainWindow()
     {
         using (var resource = typeof(MainWindow).Assembly.GetManifestResourceStream("WhatsAppBridge.js")!)
         using (var reader = new StreamReader(resource))
             script = reader.ReadToEnd();
+        flowFrames = new WhatsAppFlowFrames(script);
 
         Text = "WhatsBrowser";
         BackColor = Color.White;
@@ -45,11 +50,15 @@ internal sealed class MainWindow : Form
         Size = new Size(1440, 900);
         AutoScaleMode = AutoScaleMode.Dpi;
         editor = new RuleEditor(dataDir);
+        simulationDrafts = new SimulationDraftStore(dataDir);
         quickReplies = new QuickReplyPanel(dataDir);
         sender = new WhatsAppSender(CallAsync, DispatchInputAsync);
-        interactions = new WhatsAppInteractions(CallAsync, EscapeMenuAsync);
+        interactions = new WhatsAppInteractions(CallAsync, EscapeMenuAsync, flowFrames, DispatchInputAsync);
+        blockActions = new WhatsAppBlockActions(interactions,
+            (reply, token, message, isCurrent) => SendScopedAsync(reply, token, message, isCurrent), DescribeResult);
         quickReplies.SendRequested += SendQuickReplyAsync;
         interactionsPanel.ReadRequested += ReadInteractionsAsync;
+        interactionsPanel.SimulateRequested += SimulateBlockAsync;
         interactionsPanel.UseRequested += UseInteractionAsync;
         editor.Changed += (_, _) =>
         {
@@ -73,7 +82,10 @@ internal sealed class MainWindow : Form
         repliesTab.Controls.Add(quickReplies);
         var interactionsTab = new TabPage("Interações");
         interactionsTab.Controls.Add(interactionsPanel);
-        tabs.TabPages.AddRange([rulesTab, repliesTab, interactionsTab]);
+        var browser = new WebBrowserPanel(dataDir);
+        var browserTab = new TabPage("Web");
+        browserTab.Controls.Add(browser);
+        tabs.TabPages.AddRange([rulesTab, repliesTab, interactionsTab, browserTab]);
         web.Margin = new Padding(0, 1, 0, 1);
         workspace.Panel1.BackColor = Color.White;
         workspace.Panel1.Controls.Add(tabs);
@@ -81,6 +93,22 @@ internal sealed class MainWindow : Form
         shell.Controls.Add(workspace, 0, 1);
         shell.Controls.Add(activity, 0, 2);
         Controls.Add(shell);
+
+        void UpdateWorkspace()
+        {
+            whatsAppHidden = tabs.SelectedTab == browserTab || tabs.SelectedTab == rulesTab && editor.CanvasExpanded;
+            if (whatsAppHidden && session is not null) Stop("Automático pausado. Volte ao WhatsApp para ativá-lo.");
+            workspace.Panel2Collapsed = whatsAppHidden;
+            UpdateButtons();
+        }
+
+        editor.CanvasExpandedChanged += (_, _) => UpdateWorkspace();
+        tabs.SelectedIndexChanged += async (_, _) =>
+        {
+            UpdateWorkspace();
+            if (tabs.SelectedTab == browserTab) await browser.ActivateAsync();
+            else if (tabs.SelectedTab == rulesTab) editor.FocusCanvas();
+        };
 
         prepare.Click += async (_, _) => await PrepareLatestAsync();
         print.Click += async (_, _) => await PrintConversationAsync();
@@ -99,8 +127,14 @@ internal sealed class MainWindow : Form
         {
             closing = true;
             Stop("");
+            browser.SaveSession();
+            simulationDrafts.Flush();
         };
-        FormClosed += (_, _) => timer.Dispose();
+        FormClosed += (_, _) =>
+        {
+            timer.Dispose();
+            simulationDrafts.Dispose();
+        };
         Shown += async (_, _) => await InitializeWhatsAppAsync();
         SetStatus("Inicializando o WhatsApp Web…");
         UpdateButtons();
@@ -144,6 +178,7 @@ internal sealed class MainWindow : Form
             if (closing) return;
 
             var core = web.CoreWebView2;
+            flowFrames.Attach(core);
             core.Settings.AreHostObjectsAllowed = false;
             core.Settings.IsWebMessageEnabled = false;
             core.Settings.IsPasswordAutosaveEnabled = false;
@@ -198,12 +233,14 @@ internal sealed class MainWindow : Form
         finally { End(); }
     }
 
-    private Task<PageResult> SendMessageAsync(string reply, MatchSession? active = null, IncomingMessage? message = null)
+    private Task<PageResult> SendMessageAsync(string reply, MatchSession? active = null, IncomingMessage? message = null) =>
+        SendScopedAsync(reply, active?.Token, message, () => !closing && ready && !whatsAppHidden && (active is null || session == active));
+
+    private Task<PageResult> SendScopedAsync(string reply, Guid? token, IncomingMessage? message, Func<bool> isCurrent)
     {
         if (ActiveForm == this) web.Focus();
         var id = message?.Id;
-        return sender.SendAsync(reply, active?.Token, id is "" || id?.StartsWith("flow:", StringComparison.Ordinal) == true ? null : id,
-            () => !closing && ready && (active is null || session == active));
+        return sender.SendAsync(reply, token, id is "" or "preview" || id?.StartsWith("flow:", StringComparison.Ordinal) == true ? null : id, isCurrent);
     }
 
     private async Task EscapeMenuAsync()
@@ -222,8 +259,53 @@ internal sealed class MainWindow : Form
 
     private Task ReadInteractionsAsync() => RunInteractionAsync(() => interactions.ReadAsync());
 
+    private async Task SimulateBlockAsync()
+    {
+        if (!Begin()) return;
+        try
+        {
+            var reading = true;
+            PageResult preview;
+            try
+            {
+                preview = await interactions.PreviewAsync(session is null, () => reading && !closing && ready && !whatsAppHidden)
+                    .WaitAsync(TimeSpan.FromSeconds(6));
+            }
+            catch (TimeoutException) { preview = new PageResult { State = "interaction-preview-timeout" }; }
+            finally { reading = false; }
+            if (closing || whatsAppHidden) return;
+            if (preview.Interaction is { } view && view.Token != Guid.Empty) interactionsPanel.Present(view, Describe(preview.State));
+            string? PreviewNotice(PageResult result) => result.State is "ready" or "no-chat" or "interaction-ready" ? null :
+                result.State == "interaction-frame" ? "O formulário abriu, mas a leitura do quadro ainda não retornou campos." : Describe(result.State);
+            async Task<(IncomingMessage?, string?)> RefreshPreviewAsync()
+            {
+                var current = await interactions.PreviewAsync(false, () => !closing && ready && !whatsAppHidden);
+                return (current.Latest, PreviewNotice(current));
+            }
+            Task<BlockTestTarget> PrepareLiveAsync(Func<bool> isCurrent)
+            {
+                if (session is not null) Stop("Automático pausado para executar o bloco de teste.");
+                return blockActions.CaptureAsync(() => isCurrent() && !closing && ready && !whatsAppHidden);
+            }
+            Task<string> ApplyLiveAsync(BlockTestTarget target, FlowStep step, Func<bool> isCurrent, Action<string> status) =>
+                blockActions.ExecuteTestAsync(target, step, () => isCurrent() && !closing && ready && !whatsAppHidden, status);
+
+            using var simulator = new BlockSimulationDialog(editor.Snapshot, editor.SelectedStageId, preview.Latest, simulationDrafts.Current,
+                PreviewNotice(preview), RefreshPreviewAsync, simulationDrafts, PrepareLiveAsync, ApplyLiveAsync);
+            var closed = new TaskCompletionSource();
+            simulator.FormClosed += (_, _) => closed.TrySetResult();
+            simulator.Show(this);
+            await closed.Task;
+        }
+        catch (Exception ex)
+        {
+            if (!closing) SetStatus($"Falha ao abrir o simulador. {ex.Message}");
+        }
+        finally { End(); }
+    }
+
     private Task UseInteractionAsync(InteractiveView view, InteractiveOption option, string value) =>
-        RunInteractionAsync(() => interactions.UseAsync(view, option, value, () => !closing && ready));
+        RunInteractionAsync(() => interactions.UseAsync(view, option, value, () => !closing && ready && !whatsAppHidden));
 
     private async Task RunInteractionAsync(Func<Task<PageResult>> use)
     {
@@ -288,7 +370,7 @@ internal sealed class MainWindow : Form
                 return;
             }
             var step = await Task.Run(() => run.ProcessMessage(message.Text, message.Options ?? [])
-                .FirstOrDefault(item => item.Commands.Count > 0 || item.Branch is { } branch && NeedsWhatsApp(branch)));
+                .FirstOrDefault(item => item.Commands.Count > 0 || item.Branch is { } branch && WhatsAppBlockActions.NeedsWhatsApp(branch)));
             if (step is null)
             {
                 SetStatus("O fluxo não produziu uma resposta para preparar com a última mensagem recebida.");
@@ -380,6 +462,18 @@ internal sealed class MainWindow : Form
                 return;
             }
             if (chat.Rebase) SetStatus($"Histórico atualizado. Aguardando uma mensagem para “{active.Run.Current.Name}”.");
+            if (chat.FlowFrame is not null)
+            {
+                var embedded = await flowFrames.ReadAsync(chat);
+                if (session != active) return;
+                if (embedded.Interaction is { FrameSignature: { } signature } view && signature != active.ObservedFrame)
+                {
+                    active.ObservedFrame = signature;
+                    var message = new IncomingMessage($"flow:frame-{++active.FrameSequence}", view.Title, view.Options);
+                    await ProcessIncomingAsync(active, message, view);
+                }
+            }
+            else active.ObservedFrame = null;
             foreach (var message in chat.Fresh ?? [])
             {
                 if (session != active) return;
@@ -394,32 +488,31 @@ internal sealed class MainWindow : Form
         finally { End(); }
     }
 
-    private async Task ProcessIncomingAsync(MatchSession active, IncomingMessage message)
+    private async Task ProcessIncomingAsync(MatchSession active, IncomingMessage message, InteractiveView? view = null)
     {
         var run = active.Run;
         var input = run.Normalize(message.Text);
         var originalOptions = message.Options ?? [];
         IReadOnlyList<InteractiveOption> options = originalOptions;
-        InteractiveView? view = null;
+        var formOpenedForReading = false;
         var visited = new HashSet<Guid>();
         bool IsCurrent() => session == active && !closing && ready;
 
-        async Task<bool> DismissMenuAsync()
+        async Task<bool> DismissContextAsync(bool beforeSendingText = false)
         {
-            if (view is not { Kind: "menu" } menu) return true;
-            var result = await interactions.DismissMenuAsync(menu, IsCurrent);
+            if (view is null || view.Kind != "menu" && !(beforeSendingText && formOpenedForReading && view.Kind == "flow")) return true;
+            var result = await interactions.DismissAsync(view, IsCurrent);
             if (!Accept(result)) return false;
             view = null;
+            formOpenedForReading = false;
             return true;
         }
 
         bool Accept(PageResult result)
         {
             if (!IsCurrent()) return false;
-            if (result.State is "sent" or "submitted" or "interaction-ready" or "interaction-filled" or "interaction-complete")
-                return true;
-            var detail = result.State == "interaction-field-error" && result.Title is { Length: > 0 } field ? $" Campo “{field}”." : "";
-            Stop($"Automático pausado. {Describe(result.State)}{detail}");
+            if (WhatsAppBlockActions.Succeeded(result)) return true;
+            Stop($"Automático pausado. {DescribeResult(result)}");
             return false;
         }
 
@@ -427,18 +520,25 @@ internal sealed class MainWindow : Form
         {
             run.Visit(visited);
             var stage = run.Current;
-            if (view is null && message.Id.Length > 0 && originalOptions.Any(option => option.Kind == "menu") &&
-                (stage.FullScript is not null || stage.PreScript.Length > 0 ||
-                    stage.Branches.Any(rule => rule.Action == ReplyAction.SelectOption ||
-                        stage.WaitForInput is not null && rule.Operator == RuleOperator.HasOption)))
+            var readsScriptContext = stage.FullScript is not null || stage.PreScript.Length > 0 ||
+                stage.Branches.Any(rule => rule.Action == ReplyAction.Script);
+            var readMenu = originalOptions.Any(option => option.Kind == "menu") && (readsScriptContext ||
+                stage.Branches.Any(rule => rule.Action == ReplyAction.SelectOption ||
+                    stage.WaitForInput is not null && rule.Operator == RuleOperator.HasOption));
+            var readForm = readsScriptContext && originalOptions.Any(option => option.Kind == "flow");
+            if (view is null && message.Id.Length > 0 && (readMenu || readForm))
             {
-                var result = await interactions.ReadOptionsAsync(message, active.Token, IsCurrent);
+                var result = await interactions.ReadOptionsAsync(message, active.Token, IsCurrent, openForm: readForm);
                 if (!Accept(result)) return;
                 view = result.Interaction;
+                formOpenedForReading = view?.Kind == "flow";
                 options = view?.Options ?? originalOptions;
             }
             if (view is { Kind: "flow" })
-                await CallAsync(new { action = "watch-consume-flow", token = active.Token, view.Signature });
+            {
+                if (view.FrameSignature is { } signature) active.ObservedFrame = signature;
+                else await CallAsync(new { action = "watch-consume-flow", token = active.Token, view.Signature });
+            }
             var step = await Task.Run(() => run.EvaluateInput(message.Text, input, options));
             if (!IsCurrent()) return;
             if (step.ConsumesInput && message.Id.Length > 0) active.Handled.Add(message.Id);
@@ -448,6 +548,7 @@ internal sealed class MainWindow : Form
             {
                 var result = await action;
                 if (!Accept(result)) return false;
+                if (result.State.StartsWith("interaction-", StringComparison.Ordinal)) formOpenedForReading = false;
                 submitted |= result.State == "submitted";
                 if (result.Interaction is { } updated)
                 {
@@ -465,26 +566,14 @@ internal sealed class MainWindow : Form
 
             foreach (var command in step.Commands)
             {
-                if (command.Kind == "send" && !await DismissMenuAsync()) return;
-                var action = command.Kind switch
-                {
-                    "send" => SendMessageAsync(command.Text!.Trim(), active, message),
-                    "menu" => interactions.SelectAsync(view, message, active.Token, command.Index.ToString(System.Globalization.CultureInfo.InvariantCulture), IsCurrent),
-                    "flow" => interactions.ReplyToFlowAsync(view, message, active.Token, command.Values, IsCurrent),
-                    _ => throw new InvalidOperationException("O script retornou uma ação desconhecida."),
-                };
-                if (!await ApplyAsync(action)) return;
+                if (command.Kind == "send" && !await DismissContextAsync(beforeSendingText: true)) return;
+                if (!await ApplyAsync(blockActions.CommandAsync(command, view, message, active.Token, IsCurrent))) return;
             }
-            if (step.Branch is { } branch && NeedsWhatsApp(branch))
+            if (step.Branch is { } branch && WhatsAppBlockActions.NeedsWhatsApp(branch))
             {
-                if (branch.Action == ReplyAction.Text && !await DismissMenuAsync()) return;
-                var action = branch.Action switch
-                {
-                    ReplyAction.Text => SendMessageAsync(branch.Reply.Trim(), active, message),
-                    ReplyAction.SelectOption => interactions.SelectAsync(view, message, active.Token, branch.Reply.Trim(), IsCurrent),
-                    _ => interactions.ExecuteAsync(branch, message, active.Token, IsCurrent),
-                };
-                if (!await ApplyAsync(action)) return;
+                if (branch.Action == ReplyAction.Text && !await DismissContextAsync(beforeSendingText: true)) return;
+                var branchView = branch.Action == ReplyAction.SelectOption ? view : null;
+                if (!await ApplyAsync(blockActions.BranchAsync(branch, branchView, message, active.Token, IsCurrent))) return;
             }
             var advance = run.Advance(step);
             SetStatus(step.Branch is not { } picked
@@ -492,15 +581,12 @@ internal sealed class MainWindow : Form
                 : $"“{RuleEditor.BranchLabel(picked)}” em {active.Title}. {(submitted ? "Confirmação de envio pendente. " : "")}Próximo bloco: {step.Next.Name}.");
             if (!advance)
             {
-                await DismissMenuAsync();
+                await DismissContextAsync();
                 return;
             }
             input = step.ScriptOutput ?? step.Input;
         }
     }
-
-    private static bool NeedsWhatsApp(ReplyRule rule) =>
-        rule.Action is not (ReplyAction.None or ReplyAction.Script) && !string.IsNullOrWhiteSpace(rule.Reply);
 
     private FlowRun? CreateRun(bool allowOpening = false)
     {
@@ -533,7 +619,7 @@ internal sealed class MainWindow : Form
 
     private bool Begin()
     {
-        if (!ready || busy || closing) return false;
+        if (!ready || busy || closing || whatsAppHidden) return false;
         busy = true;
         UpdateButtons();
         return true;
@@ -558,14 +644,22 @@ internal sealed class MainWindow : Form
 
     private void UpdateButtons()
     {
-        reload.Enabled = web.CoreWebView2 is not null;
-        print.Enabled = ready && !busy;
-        quickReplies.SetSendAvailable(ready && !busy);
-        interactionsPanel.SetAvailable(ready && !busy);
-        prepare.Enabled = ready && !busy && session is null;
-        activate.Enabled = session is not null || (ready && !busy);
+        var available = ready && !busy && !whatsAppHidden;
+        reload.Enabled = !whatsAppHidden && web.CoreWebView2 is not null;
+        print.Enabled = available;
+        quickReplies.SetSendAvailable(available);
+        interactionsPanel.SetAvailable(available);
+        prepare.Enabled = available && session is null;
+        activate.Enabled = session is not null || available;
         activate.Text = session is null ? "Ativar automático" : "Pausar automático";
         activate.BackColor = session is null ? Ui.Green : Ui.Alert;
+    }
+
+    private static string DescribeResult(PageResult result)
+    {
+        var message = Describe(result.State);
+        return result.State == "interaction-field-error" && result.Title is { Length: > 0 } field
+            ? $"{message} Campo “{field}”." : message;
     }
 
     private static string Describe(string state) => state switch
@@ -581,20 +675,28 @@ internal sealed class MainWindow : Form
         "insert-failed" => "O WhatsApp não confirmou o texto no campo de mensagem.",
         "send-unavailable" => "O botão Enviar não foi identificado. Confira o campo da conversa.",
         "submitted" or "cleared" => "Envio acionado. A confirmação ainda não apareceu na conversa.",
+        "sent" => "Mensagem enviada no WhatsApp.",
+        "script-wait-complete" => "Pausa concluída.",
         "unconfirmed" => "O campo mudou durante o envio. Confira a conversa antes de tentar novamente.",
         "pending" => "O WhatsApp manteve a resposta no campo. O envio não foi confirmado.",
         "interaction-ready" => "Selecione um dos controles exibidos pelo WhatsApp Web.",
         "interaction-none" => "Nenhum controle interativo foi encontrado na conversa aberta.",
         "interaction-no-options" => "A última mensagem recebida está disponível acima. Nenhum controle interativo foi detectado nela.",
         "interaction-confirm" => "A opção foi escolhida. Confirme o envio na lista de controles.",
+        "interaction-menu-confirm-missing" => "O botão de confirmação da lista não ficou disponível após a seleção.",
         "interaction-filled" => "Valor aplicado ao formulário.",
         "interaction-complete" => "O WhatsApp concluiu a interação.",
         "interaction-ambiguous" => "Mais de um controle corresponde ao rótulo. Escolha manualmente na aba Interações.",
         "interaction-option-missing" => "O controle configurado não está disponível na mensagem ou na tela atual.",
         "interaction-field-error" => "O formulário não aceitou o valor configurado.",
+        "interaction-next-missing" => "O botão para continuar ou enviar está indisponível na tela atual do formulário.",
         "interaction-submit-missing" => "Os campos foram preenchidos. O botão de confirmação não pôde ser identificado.",
-        "interaction-frame" => "O formulário abriu em um quadro isolado. Use os controles diretamente no WhatsApp Web.",
+        "interaction-frame" => "O formulário abriu, mas os controles do quadro ainda não puderam ser lidos.",
+        "interaction-frame-changed" => "A tela do formulário mudou antes de aplicar a resposta.",
+        "interaction-flow-no-fields" => "O formulário abriu, mas nenhum campo foi identificado na tela atual.",
+        "interaction-flow-too-many-answers" => "O script passou mais respostas do que há campos na tela atual do formulário.",
         "interaction-unconfirmed" => "O WhatsApp Web não confirmou a ação interativa. Confira os controles da conversa.",
+        "interaction-preview-timeout" => "O WhatsApp Web demorou a responder. Use Simular bloco para tentar ler a tela de novo.",
         "canceled" => "A operação foi interrompida antes de confirmar o envio.",
         "outside" => "Aguarde o WhatsApp Web carregar.",
         _ => "Não foi possível acessar o campo da conversa. Confira se o WhatsApp Web está aberto.",
@@ -605,6 +707,8 @@ internal sealed class MainWindow : Form
         public Guid Token { get; } = token;
         public string Title { get; } = title;
         public FlowRun Run { get; } = run;
+        public string? ObservedFrame { get; set; }
+        public int FrameSequence { get; set; }
         public HashSet<string> Handled { get; } = new(StringComparer.Ordinal);
     }
 

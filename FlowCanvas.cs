@@ -12,9 +12,11 @@ internal sealed class FlowCanvas : Control
     private const int RowHeight = 29;
     private const float MinZoom = .06f;
     private const float MaxZoom = 1.8f;
+    internal const int GridStep = 24;
     private readonly ContextMenuStrip portMenu = new();
     private readonly ToolTip hints = new();
     private ReplyFlow? flow;
+    private IReadOnlyList<FlowStage>? externalDestinations;
     private Guid selected;
     private int branch;
     private (Guid Node, int Output)? pending;
@@ -35,6 +37,9 @@ internal sealed class FlowCanvas : Control
     public event Action<Guid, int, PortSide>? PortMoved;
     public event Action<Guid>? WaitToggled;
     public event Action<Guid, bool>? ScriptRequested;
+    public event Action? BackgroundClicked;
+    public event Action? CopyRequested;
+    public event Action? PasteRequested;
 
     public FlowCanvas()
     {
@@ -52,9 +57,10 @@ internal sealed class FlowCanvas : Control
         base.Dispose(disposing);
     }
 
-    public void Present(ReplyFlow flow, Guid selected, int branch)
+    public void Present(ReplyFlow flow, Guid selected, int branch, IReadOnlyList<FlowStage>? externalDestinations = null)
     {
         this.flow = flow;
+        this.externalDestinations = externalDestinations;
         this.selected = selected;
         this.branch = branch;
         Invalidate();
@@ -69,7 +75,69 @@ internal sealed class FlowCanvas : Control
     public static bool Waits(ReplyFlow flow, FlowStage stage) => stage.WaitForInput ??
         !flow.Stages.Any(origin => origin.ContinueWithSameInput && origin.Branches.Any(rule => rule.NextStageId == stage.Id));
 
-    public Point NewStagePoint() => FreePoint(Point.Round(ToWorld(new PointF(ClientSize.Width * .43f, ClientSize.Height * .25f))));
+    public Point NewStagePoint(FlowStage? prototype = null)
+    {
+        var point = Point.Round(ToWorld(new PointF(ClientSize.Width * .43f, ClientSize.Height * .25f)));
+        return FreePoint(point, prototype is null ? null : BoundsOf(prototype).Size);
+    }
+
+    public Dictionary<Guid, Point> ArrangeBlocks()
+    {
+        var result = new Dictionary<Guid, Point>();
+        if (flow is null) return result;
+        var stages = flow.Stages.ToDictionary(stage => stage.Id);
+        var depth = new Dictionary<Guid, int>();
+        foreach (var root in flow.Stages.OrderByDescending(stage => stage.Id == flow.StartStageId))
+        {
+            if (!depth.TryAdd(root.Id, 0)) continue;
+            var queue = new Queue<FlowStage>();
+            queue.Enqueue(root);
+            while (queue.TryDequeue(out var stage))
+            {
+                IEnumerable<Guid?> targets = stage.FullScript is not null ? [stage.FullScriptTarget] :
+                    stage.Branches.Select(branch => branch.NextStageId);
+                foreach (var target in targets)
+                    if (target is { } id && stages.TryGetValue(id, out var next) && depth.TryAdd(id, depth[stage.Id] + 1))
+                        queue.Enqueue(next);
+            }
+        }
+        const int columnWidth = 4800;
+        var column = 72;
+        var y = 72;
+        foreach (var layer in depth.GroupBy(item => item.Value).OrderBy(group => group.Key))
+        {
+            var x = column;
+            var height = 0;
+            foreach (var item in layer)
+            {
+                var bounds = BoundsOf(stages[item.Key]);
+                if (x > column && x + bounds.Width > column + columnWidth)
+                {
+                    x = column;
+                    y += height + GridStep * 3;
+                    height = 0;
+                }
+                if (y + Math.Max(height, bounds.Height) >= 90_000)
+                {
+                    column += columnWidth + GridStep * 6;
+                    x = column;
+                    y = 72;
+                    height = 0;
+                }
+                result[item.Key] = new Point(x, y);
+                x += GridCeiling(bounds.Width) + GridStep * 2;
+                height = Math.Max(height, GridCeiling(bounds.Height));
+            }
+            y += height + GridStep * 4;
+        }
+        return result;
+    }
+
+    private static int GridCeiling(float value) => (int)Math.Ceiling(value / GridStep) * GridStep;
+
+    internal static Point SnapToGrid(Point world) => new(
+        (int)Math.Round((double)world.X / GridStep) * GridStep,
+        (int)Math.Round((double)world.Y / GridStep) * GridStep);
 
     public Point TargetPoint(FlowStage source, PortSide side)
     {
@@ -84,12 +152,18 @@ internal sealed class FlowCanvas : Control
         return FreePoint(point);
     }
 
-    private Point FreePoint(Point point)
+    private Point FreePoint(Point point, SizeF? prototype = null)
     {
         if (flow is null) return point;
-        for (var i = 0; i < flow.Stages.Count &&
-            flow.Stages.Any(stage => BoundsOf(stage).IntersectsWith(new RectangleF(point.X, point.Y, CardWidth, RowsTop + RowHeight))); i++)
-            point.Y += RowsTop + RowHeight + 36;
+        var size = prototype ?? new SizeF(CardWidth, RowsTop + RowHeight);
+        var boxes = flow.Stages.Select(BoundsOf).ToArray();
+        for (var i = 0; i < boxes.Length; i++)
+        {
+            var area = new RectangleF(point, size);
+            var bottom = boxes.Where(box => box.IntersectsWith(area)).Select(box => box.Bottom).DefaultIfEmpty(point.Y).Max();
+            if (bottom <= point.Y) break;
+            point.Y = (int)bottom + 36;
+        }
         return point;
     }
 
@@ -128,7 +202,8 @@ internal sealed class FlowCanvas : Control
         base.OnPaint(e);
         if (flow is null) return;
         var graphics = e.Graphics;
-        var gap = Math.Max(13, 23 * zoom);
+        var step = GridStep * zoom;
+        var gap = step * Math.Max(1, MathF.Ceiling(13 / step));
         using var dots = new SolidBrush(Color.FromArgb(197, 214, 205));
         for (var x = offset.X % gap; x < Width; x += gap)
             for (var y = offset.Y % gap; y < Height; y += gap)
@@ -199,7 +274,8 @@ internal sealed class FlowCanvas : Control
                 DrawButton(ScriptBounds(box, true), "Script completo", stage.FullScript is not null);
                 if (stage.FullScript is not null)
                 {
-                    var target = flow.Stages.FirstOrDefault(item => item.Id == stage.FullScriptTarget)?.Name ?? "Finalizar";
+                    var target = flow.Stages.FirstOrDefault(item => item.Id == stage.FullScriptTarget)?.Name ??
+                        externalDestinations?.FirstOrDefault(item => item.Id == stage.FullScriptTarget)?.Name ?? "Finalizar";
                     graphics.DrawString($"Destino  ·  {target}", body, ink, RowBounds(box, 0), text);
                 }
                 else if (stage.Branches.Count == 0)
@@ -402,9 +478,14 @@ internal sealed class FlowCanvas : Control
     {
         base.OnMouseMove(e);
         if (dragStage is not null)
-            dragPosition = new Point(
-                Math.Clamp(dragStart.X + (int)((e.X - mouseStart.X) / zoom), -RuleEngine.MaxCoordinate, RuleEngine.MaxCoordinate),
-                Math.Clamp(dragStart.Y + (int)((e.Y - mouseStart.Y) / zoom), -RuleEngine.MaxCoordinate, RuleEngine.MaxCoordinate));
+        {
+            var position = new Point(dragStart.X + (int)((e.X - mouseStart.X) / zoom),
+                dragStart.Y + (int)((e.Y - mouseStart.Y) / zoom));
+            var snap = (ModifierKeys & Keys.Shift) != 0;
+            if (snap) position = SnapToGrid(position);
+            var limit = snap ? RuleEngine.MaxCoordinate / GridStep * GridStep : RuleEngine.MaxCoordinate;
+            dragPosition = new Point(Math.Clamp(position.X, -limit, limit), Math.Clamp(position.Y, -limit, limit));
+        }
         else if (panning)
             offset = new PointF(originalOffset.X + e.X - mouseStart.X, originalOffset.Y + e.Y - mouseStart.Y);
         pointer = ToWorld(e.Location);
@@ -415,10 +496,18 @@ internal sealed class FlowCanvas : Control
     {
         base.OnMouseUp(e);
         var moved = dragStage;
+        var clickedBackground = panning && e.Button == MouseButtons.Left &&
+            Math.Abs(e.X - mouseStart.X) <= 4 && Math.Abs(e.Y - mouseStart.Y) <= 4;
+        if (clickedBackground) offset = originalOffset;
         dragStage = null;
         panning = false;
         Capture = false;
         if (moved is { } id && dragPosition != dragStart) StageMoved?.Invoke(id, dragPosition);
+        if (clickedBackground)
+        {
+            CancelConnection();
+            BackgroundClicked?.Invoke();
+        }
         Invalidate();
     }
 
@@ -443,6 +532,8 @@ internal sealed class FlowCanvas : Control
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
         if (keyData == Keys.Escape && pending is not null) { CancelConnection(); return true; }
+        if (keyData == (Keys.Control | Keys.C) && CopyRequested is { } copy) { copy(); return true; }
+        if (keyData == (Keys.Control | Keys.V) && PasteRequested is { } paste) { paste(); return true; }
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
