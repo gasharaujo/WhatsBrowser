@@ -86,17 +86,18 @@ public sealed class FlowRun
 
     internal string Normalize(string message) => flow.NormalizeInput ? RuleEngine.Preprocess(message) : message;
 
-    internal FlowStep EvaluateInput(string message, string input, IReadOnlyList<InteractiveOption>? options, List<ScriptLog>? trace = null)
+    internal FlowStep EvaluateInput(string message, string input, IReadOnlyList<InteractiveOption>? options, List<ScriptLog>? trace = null,
+        bool includeLogValues = true)
     {
         var commands = new List<ScriptCommand>();
         if (Current.PreScript.Length > 0)
-            input = RunScript(Current.PreScript, message, input, options, commands, trace) ?? input;
+            input = RunScript(Current.PreScript, message, input, options, commands, trace, includeLogValues) ?? input;
         var branch = Current.FullScript is not null
             ? new ReplyRule("Script completo", RuleOperator.Any, "", "", Current.FullScriptTarget, ReplyAction.None)
             : RuleEngine.FindMatch(Current.Branches.Select(Resolve), input, flow.NormalizeInput, options);
         var next = branch is null ? Current : stages[branch.NextStageId ?? flow.StartStageId];
         var script = Current.FullScript ?? (branch?.Action == ReplyAction.Script ? branch.Reply : "");
-        var output = script.Length > 0 ? RunScript(script, message, input, options, commands, trace, branch?.Action == ReplyAction.Script) : null;
+        var output = script.Length > 0 ? RunScript(script, message, input, options, commands, trace, includeLogValues, branch?.Action == ReplyAction.Script) : null;
         var step = new FlowStep(Current, branch, next, input, output);
         step.Commands.AddRange(commands);
         return step;
@@ -138,7 +139,7 @@ public sealed class FlowRun
     }
 
     private string? RunScript(string source, string message, string input, IReadOnlyList<InteractiveOption>? options,
-        List<ScriptCommand> commands, List<ScriptLog>? trace, bool legacy = false)
+        List<ScriptCommand> commands, List<ScriptLog>? trace, bool includeLogValues, bool legacy = false)
     {
         try
         {
@@ -161,6 +162,7 @@ public sealed class FlowRun
                 .SetValue("optionsJson", legacy ? JsonSerializer.Serialize(controls, ScriptJson) : JsonSerializer.Serialize(choices))
                 .SetValue("fieldsJson", JsonSerializer.Serialize(fields))
                 .SetValue("captureLogs", trace is not null)
+                .SetValue("includeLogValues", includeLogValues)
                 .SetValue("variablesJson", variables.GetRawText());
             var result = engine.Evaluate("""
                 (() => {
@@ -181,6 +183,10 @@ public sealed class FlowRun
                     function logger(level) {
                         return (...args) => {
                             if (!captureLogs || logs.length >= 150 || loggedChars >= 12000) return;
+                            if (!includeLogValues) {
+                                logs.push({ level, text: `${args.length}` });
+                                return;
+                            }
                             const text = args.map(format).join(" ").slice(0, Math.min(1000, 12000 - loggedChars));
                             loggedChars += text.length;
                             logs.push({ level, text });

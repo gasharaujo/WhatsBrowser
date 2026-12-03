@@ -30,6 +30,14 @@ O aplicativo pausa o automático se você trocar a conversa ou alterar as regras
 
 Em **Fluxos → Mensagem inicial…**, configure o texto e clique em **Aplicar**. Marque **Enviar ao iniciar a automação, sem confirmação** para enviar assim que clicar em **Ativar automático** na conversa aberta. Com a opção desmarcada, o diálogo permite enviar a mensagem ou só ativar. Clique em **Salvar** para manter a configuração do fluxo.
 
+Use **Pausar automático** para interromper a execução após a ação em curso. **Continuar de onde parou** retoma uma pausa recuperável na mesma conversa, com o bloco e as variáveis da execução. Para começar uma nova execução, use **Ativar automático**.
+
+### Diagnóstico
+
+Clique em **Diagnóstico** no cabeçalho para acompanhar os eventos recentes. O histórico local registra blocos, comandos, tentativas, resultados e o motivo da pausa. Em uma falha, o app também registra a estrutura dos controles visíveis no WhatsApp. Use **Capturar controles atuais** para registrar outra leitura, por exemplo, depois de abrir o formulário manualmente. Essa leitura não clica em nenhum controle.
+
+Use **Salvar relatório…** para gerar o arquivo JSON que pode ser anexado no chat. O relatório contém referências anônimas para correlacionar mensagens e campos. Textos da conversa, valores digitados, código dos scripts e conteúdos do console ficam fora do arquivo. O histórico continua disponível após fechar o app e conserva os eventos mais recentes até o limite do arquivo.
+
 ### Canvas de várias interações
 
 Cada bloco com regras aceita várias saídas. Use **↑** e **↓** para ordenar e definir qual condição tem prioridade. As ações disponíveis são **Enviar texto**, **Selecionar opção** e **Não enviar**. A seleção aceita o rótulo ou o número exibido na ordem do WhatsApp, começando em **1**.
@@ -45,6 +53,8 @@ Selecione um bloco no canvas e use **Ctrl+C** para copiar e **Ctrl+V** para cola
 ### Scripts no canvas
 
 **Script pré-saída** roda antes de avaliar as condições. **Script completo** usa o JavaScript do bloco e uma única ligação para o próximo bloco. Desative o script completo para voltar às saídas configuradas no bloco. Os fluxos da versão anterior continuam disponíveis.
+
+Abra **Cheat sheet**, no canto superior direito de qualquer editor de scripts, para consultar a sintaxe e ver exemplos.
 
 O script recebe `Message` com o texto original, `options` com pares `[rótulo, descrição]` ou listas `[rótulo]` e `fields` com os nomes e tipos dos campos da tela atual. Os nomes vêm dos controles exibidos no WhatsApp.
 
@@ -95,7 +105,7 @@ Abra **Web** para navegar, pesquisar na barra de endereço e abrir abas com **+*
 | Ctrl+Shift+B | Mostrar ou ocultar a barra de favoritos |
 | Ctrl+Shift+O | Organizar favoritos |
 
-A aba Web usa Chromium pelo WebView2 e tem um perfil de navegação separado. Ao abrir **Web** ou maximizar o canvas, a automação do WhatsApp é pausada. Volte à conversa para ativá-la de novo.
+A aba Web usa Chromium pelo WebView2 e tem um perfil de navegação separado. O WhatsApp aparece ao lado por padrão. Use o botão **Expandir Web** ao lado do endereço para navegar em toda a janela. **Desacoplar ferramentas** move as abas de trabalho para uma janela independente. **Acoplar ao WhatsApp** reúne as abas e a conversa na janela principal. A execução continua ao trocar de aba, expandir a área de trabalho ou mover as ferramentas.
 
 ### Menus, quick replies e WhatsApp Flows
 

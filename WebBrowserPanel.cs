@@ -33,6 +33,7 @@ internal sealed class WebBrowserPanel : UserControl
     private readonly Button forward = Ui.Button("→");
     private readonly Button reload = Ui.Button("↻");
     private readonly Button favorite = Ui.Button("☆");
+    private readonly Button expandWorkspace = Ui.Button("⛶");
     private readonly System.Windows.Forms.Timer saveTimer = new() { Interval = 300 };
     private readonly ToolTip tips = new();
     private Task<CoreWebView2Environment>? environment;
@@ -41,6 +42,8 @@ internal sealed class WebBrowserPanel : UserControl
     private string storageError = "";
 
     private BrowserTab? Active => tabs.SelectedTab as BrowserTab;
+
+    public event EventHandler? ExpansionRequested;
 
     public WebBrowserPanel(string directory)
     {
@@ -103,7 +106,7 @@ internal sealed class WebBrowserPanel : UserControl
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         var options = Ui.Button("⋯");
         var add = Ui.Button("+");
-        foreach (var button in new[] { back, forward, reload, favorite, options, add })
+        foreach (var button in new[] { back, forward, reload, favorite, options, add, expandWorkspace })
         {
             button.AutoSize = false;
             button.Size = new Size(36, 31);
@@ -115,11 +118,12 @@ internal sealed class WebBrowserPanel : UserControl
         var go = Ui.Button("Ir", primary: true);
         Tip(add, "Nova aba · Ctrl+T");
         Tip(options, "Opções do navegador");
+        Tip(expandWorkspace, "Expandir Web");
         bar.Controls.Add(ButtonRow(back, forward, reload), 0, 0);
         address.Anchor = AnchorStyles.Left | AnchorStyles.Right;
         address.Margin = new Padding(5, 0, 7, 0);
         bar.Controls.Add(address, 1, 0);
-        bar.Controls.Add(ButtonRow(go, favorite, add, options), 2, 0);
+        bar.Controls.Add(ButtonRow(go, favorite, add, expandWorkspace, options), 2, 0);
         back.Click += (_, _) => WithPage(core => { if (core.CanGoBack) core.GoBack(); });
         forward.Click += (_, _) => WithPage(core => { if (core.CanGoForward) core.GoForward(); });
         reload.Click += (_, _) => ReloadPage();
@@ -140,6 +144,7 @@ internal sealed class WebBrowserPanel : UserControl
         go.Click += async (_, _) => await GoAsync();
         favorite.Click += (_, _) => AddFavorite();
         add.Click += (_, _) => NewPage();
+        expandWorkspace.Click += (_, _) => ExpansionRequested?.Invoke(this, EventArgs.Empty);
         address.KeyDown += async (_, e) =>
         {
             if (e.KeyCode != Keys.Enter) return;
@@ -147,6 +152,13 @@ internal sealed class WebBrowserPanel : UserControl
             await GoAsync();
         };
         return bar;
+    }
+
+    public void SetWorkspaceExpansion(bool available, bool expanded)
+    {
+        expandWorkspace.Visible = available;
+        expandWorkspace.Text = expanded ? "↔" : "⛶";
+        Tip(expandWorkspace, expanded ? "Mostrar WhatsApp ao lado" : "Expandir Web");
     }
 
     private static TableLayoutPanel PageFrame()

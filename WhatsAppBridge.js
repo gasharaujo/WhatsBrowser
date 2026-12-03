@@ -1,7 +1,8 @@
 (function (request) {
     'use strict';
     const whatsappOrigin = 'https://web.whatsapp.com';
-    const inFlowFrame = request.action === 'interaction-frame-controls' || request.action === 'interaction-frame-pick';
+    const checkingFrameChoice = request.action === 'interaction-frame-choice-status';
+    const inFlowFrame = checkingFrameChoice || request.action === 'interaction-frame-controls' || request.action === 'interaction-frame-pick';
     if (inFlowFrame) {
         const ancestors = location.ancestorOrigins;
         if (window === window.top || ancestors[ancestors.length - 1] !== whatsappOrigin || location.origin !== request.origin ||
@@ -24,8 +25,9 @@
         '[data-testid*="list-message-options" i], [data-testid*="list-message-modal" i], ' +
         '[data-testid*="list-picker" i], [data-testid*="single-select-modal" i], [data-testid*="list-message-drawer" i]';
     const activeInteraction = state.interaction;
+    const diagnosticProbe = request.action === 'diagnostic-probe';
     const mainSelectors = ['#main', '[data-testid="conversation-panel-wrapper"]', '[data-testid="conversation-panel"]'];
-    const isInteractionRead = !inFlowFrame && (request.action.startsWith('interaction-') || request.action.startsWith('watch-'));
+    const isInteractionRead = !inFlowFrame && (diagnosticProbe || request.action.startsWith('interaction-') || request.action.startsWith('watch-'));
     const trackedForm = activeInteraction?.mode === 'flow' && visible(activeInteraction.root) &&
         !activeInteraction.root.closest('[aria-hidden="true"]') ? activeInteraction.root : null;
     const flowDrawer = isInteractionRead ? trackedForm || findFlowDrawer() : null;
@@ -48,7 +50,7 @@
     ]) || (formOverlay ? main?.querySelector(`footer ${editable}, [data-testid="conversation-compose-box"] ${editable}`) : null);
     const panel = main || editor?.closest('main, [role="main"]') || editor?.closest('footer')?.parentElement;
     const standalonePreview = request.action === 'interaction-preview' && Boolean(formOverlay);
-    if ((!panel || !editor) && !standalonePreview && !inFlowFrame) return { state: 'no-chat' };
+    if ((!panel || !editor) && !standalonePreview && !inFlowFrame && !diagnosticProbe) return { state: 'no-chat' };
     const composer = editor?.closest('[data-testid="conversation-compose-box"]');
     const footer = editor?.closest('footer') || composer || panel;
     const header = first(panel, ['header', '[data-testid="conversation-panel-header"]']) || (formOverlay ? panel?.querySelector('header') : null);
@@ -83,13 +85,18 @@
     const menuCaption = /^(?:(?:ver|abrir|mostrar) (?:a |o |as )?(?:lista|menu|opções)|(?:escolha|escolher|selecionar|selecione) (?:uma )?opção|(?:view|open|show) (?:the )?(?:list|menu|options)|choose an option)$/i;
     const menuPrompt = /^(?:escolher|escolha|selecionar|selecione|ver|visualizar|mostrar|choose|select|view)\s/i;
     const flowCaption = /^(?:(?:abrir|iniciar|preencher|responder|continuar)\s+(?:(?:o|a)\s+)?(?:formulário|cadastro|ficha)|open form|open flow|fill out form|ver resposta|view response)$/i;
+    const flowStartCaption = /^(?:começar|iniciar|start|begin)$/i;
+    const markedQuickReply = '[data-button-type="quick_reply" i], [data-testid*="quick-reply" i]';
+    const flowInstructions = (text) => /\b(?:preencha|responda|informe)\b/i.test(text) &&
+        /\b(?:formulário|dados (?:do|da) (?:veículo|cliente|vendedor))\b/i.test(text);
     const menuIcon = /list|single[-_ ]?select/i;
     const menuItems = '[data-testid*="list-message-row" i], [data-testid*="list-row" i], [data-testid*="list-message-item" i], ' +
         '[data-testid*="single-select-item" i], [role="option"], [role="radio"], [role="menuitem"], [role="menuitemradio"]';
     const menuRows = `${menuItems}, input[type="radio"]`;
-    const captionNodes = (scope) => [...scope.querySelectorAll('span, div')].filter((node) => {
+    const captionNodes = (scope, messageScope = scope) => [...scope.querySelectorAll('span, div')].filter((node) => {
         const text = clean(node.textContent);
         return text.length <= 60 && (menuCaption.test(text) || flowCaption.test(text) ||
+            flowStartCaption.test(text) && flowInstructions(oneLine(messageScope.textContent)) ||
             menuPrompt.test(text) && (node.querySelector('svg') || node.parentElement?.querySelector('svg')));
     });
     const actionExclusions = ` ${excluded}, header, footer, ${dialogSelectors}`;
@@ -144,20 +151,20 @@
             node.offsetWidth >= 100 && node.offsetHeight >= 20 && node.offsetHeight <= 66 && getComputedStyle(node).textAlign === 'center');
     }
 
-    function content(scope, options) {
-        const blocked = (node) => options.some((item) => item.node.contains(node)) ||
+    function content(scope, controls, useLastTextSpan = false) {
+        const blocked = (node) => controls.some((item) => item.node.contains(node)) ||
             node.matches(messageChrome) || node.matches('button, [role="button"], input, video, audio, svg, script, style');
         const body = first(scope, [
             '[data-testid*="interactive" i][data-testid*="body" i]',
             '[data-testid*="list-message-body" i], [data-testid*="template-body" i], [data-testid*="button-message-body" i]',
             '[data-testid="message-body"], [data-testid="msg-body"], [data-testid="msg-text"]',
         ]);
-        const ordinary = [...scope.querySelectorAll('[data-testid="selectable-text"], span.selectable-text, .copyable-text[dir="auto"]')]
-            .filter((node) => visible(node) && !node.closest(messageChrome) && !node.closest('button, [role="button"]') &&
-                !options.some((item) => item.node.contains(node)));
-        const text = body && !blocked(body) && !body.closest(messageChrome) && !body.closest('button, [role="button"]') ? body :
-            !options.length ? ordinary.at(-1) : null;
-        if (text && !text.querySelector(messageChrome) && !options.some((item) => text.contains(item.node))) {
+        let text = body && !blocked(body) && !body.closest(messageChrome) && !body.closest('button, [role="button"]') ? body : null;
+        if (!text && useLastTextSpan && !controls.length) {
+            text = [...scope.querySelectorAll('[data-testid="selectable-text"], span.selectable-text, .copyable-text[dir="auto"]')]
+                .findLast((node) => visible(node) && !node.closest(messageChrome) && !node.closest('button, [role="button"]'));
+        }
+        if (text && !text.querySelector(messageChrome) && !controls.some((item) => text.contains(item.node))) {
             const rendered = clean(text.innerText);
             const stored = clean(text.textContent);
             return stored.includes('\n') && !rendered.includes('\n') ? stored : rendered || stored;
@@ -206,7 +213,7 @@
         else if (scope.parentElement && scope.parentElement !== panel && scope.parentElement.childElementCount <= 8) {
             const siblingActions = [...scope.parentElement.children].some((node) => node !== scope &&
                 !node.closest(excluded) && (node.matches(clickable) || node.querySelector(clickable) ||
-                    captionNodes(node).length || plainControl(node) || [...node.querySelectorAll('div, span')].some(plainControl)));
+                    captionNodes(node, scope).length || plainControl(node) || [...node.querySelectorAll('div, span')].some(plainControl)));
             if (siblingActions && singleMessage(scope.parentElement)) scope = scope.parentElement;
         }
         const row = [direction, scope, element].find(visible) || [...scope.children].find(visible);
@@ -222,7 +229,7 @@
                 if (elements.has(parent)) return true;
             return false;
         };
-        function remember({ id, key, row, scope, incoming }, options, text) {
+        function remember({ id, key, row, scope, incoming }, controls, text) {
             elements.add(scope);
             const label = (scope.matches('[data-pre-plain-text]') ? scope : scope.querySelector('[data-pre-plain-text]'))
                 ?.getAttribute('data-pre-plain-text')?.trim() || '';
@@ -233,14 +240,16 @@
                 fallbackCounts.set(signature, nth);
                 rowId = `dom:${signature}:${nth}`;
             }
-            rows.set(rowId, { id: rowId, key, incoming, element: row, label, text, options: incoming ? options : [] });
+            const options = incoming ? controls.filter((item) => enabled(item.node)) : [];
+            rows.set(rowId, { id: rowId, key, incoming, element: row, scope, label, text, options });
         }
         for (const element of panel.querySelectorAll(`${directionSelector}, ${nativeSelector}, ${messageContainer}`)) {
             if (footer !== panel && footer.contains(element)) continue;
             const message = identify(element);
             if (!message.row || message.incoming === null || elements.has(message.scope) || message.id && rows.has(message.id)) continue;
-            const options = messageOptions(message.scope);
-            remember(message, options, content(message.scope, options));
+            const controls = messageControls(message.scope);
+            // With no native ID, use the same body before the CTA mounts and after it becomes disabled.
+            remember(message, controls, content(message.scope, controls, Boolean(message.id)));
         }
         const unmarked = [...panel.querySelectorAll(`${clickable}, div, span`)].filter((node) =>
             !node.closest(actionExclusions) && !represented(node) &&
@@ -248,7 +257,7 @@
         for (const control of [...new Set([...unmarked, ...captionNodes(panel)])].slice(-120)) {
             if (!visible(control) || control.closest(actionExclusions) || represented(control)) continue;
             const card = unmarkedCard(control);
-            if (card && !elements.has(card.scope) && (!card.id || !rows.has(card.id))) remember(card, card.options, card.text);
+            if (card && !elements.has(card.scope) && (!card.id || !rows.has(card.id))) remember(card, card.controls, card.text);
         }
         return [...rows.values()].sort((a, b) =>
             a.element === b.element ? 0 : a.element.compareDocumentPosition(b.element) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
@@ -259,22 +268,22 @@
         for (let scope = caption.parentElement, depth = 0; scope && scope !== panel && depth < 7; scope = scope.parentElement, depth++) {
             if (scope.querySelector('header, footer, [role="log"], [role="grid"], [role="listbox"]') ||
                 scope.querySelectorAll(`${nativeSelector}, ${directionSelector}, ${messageContainer}`).length > 3) break;
-            const options = messageOptions(scope);
-            const trigger = options.find((item) => item.node.contains(caption));
+            const controls = messageControls(scope);
+            const trigger = controls.find((item) => item.node.contains(caption));
             if (!trigger) continue;
-            const aligned = options[0].node.getBoundingClientRect();
+            const aligned = controls[0].node.getBoundingClientRect();
             const body = [...scope.querySelectorAll('[data-pre-plain-text], [data-testid*="message-body" i]'), ...scope.children]
-                .find((node) => !options.some((item) => node.contains(item.node) || item.node.contains(node)) &&
+                .find((node) => !controls.some((item) => node.contains(item.node) || item.node.contains(node)) &&
                     !node.closest(messageChrome) && visible(node) && clean(node.textContent).length >= 8 &&
-                    (node.compareDocumentPosition(options[0].node) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+                    (node.compareDocumentPosition(controls[0].node) & Node.DOCUMENT_POSITION_FOLLOWING) &&
                     compatibleCardBody(node.getBoundingClientRect(), aligned));
             if (!body) continue;
-            const text = content(scope, options);
+            const text = content(scope, controls);
             if (!text || menuCaption.test(text)) continue;
             const onIncomingSide = surface.right - aligned.right - (aligned.left - surface.left) > 24;
             const message = identify(scope);
             if (message.incoming === false || message.incoming === null && !onIncomingSide) return null;
-            return { ...message, scope, row: visible(scope) ? scope : trigger.node, incoming: true, text, options };
+            return { ...message, scope, row: visible(scope) ? scope : trigger.node, incoming: true, text, controls };
         }
         return null;
     }
@@ -314,7 +323,7 @@
         return true;
     }
 
-    function messageOptions(scope) {
+    function messageControls(scope) {
         const options = [];
         const captions = new Set(captionNodes(scope));
         const candidates = new Set([...scope.querySelectorAll(`${clickable}, ${iconSelector}`), ...captions,
@@ -335,7 +344,7 @@
                 ancestor = handler || ancestor;
             }
             const node = ancestor && !ancestor.matches(semanticButton) ? first(ancestor, [semanticButton]) || ancestor : ancestor;
-            if (!node || node === scope || !scope.contains(node) || !enabled(node) || node.closest(excluded) || node.matches('[role="link"]') ||
+            if (!node || node === scope || !scope.contains(node) || !visible(node) || node.closest(excluded) || node.matches('[role="link"]') ||
                 options.some((item) => item.node.contains(node) || node.contains(item.node))) continue;
             const label = labelOf(node);
             const testId = `${node.getAttribute('data-testid') || ''} ${node.closest(actionMarker)?.getAttribute('data-testid') || ''}`;
@@ -347,11 +356,13 @@
             const popup = node.getAttribute('aria-haspopup');
             const controlled = document.getElementById(node.getAttribute('aria-controls') || '');
             const listInstruction = menuPrompt.test(label) &&
-                !node.closest('[data-button-type="quick_reply" i], [data-testid*="quick-reply" i]') &&
+                !node.closest(markedQuickReply) &&
                 (/\b(?:na lista|da lista|lista a seguir|lista abaixo|from the list|list below)\b/i.test(clean(scope.textContent)) ||
                     node.querySelector('svg') && /\b(?:lista|list|opções|options)\b/i.test(clean(scope.textContent)));
+            const formInstruction = flowStartCaption.test(label) && !node.closest(markedQuickReply) &&
+                flowInstructions(oneLine(content(scope, [{ node }])));
             const kind = node.closest(flowMarker) || /(?:^|[\s_-])(?:flows?|form)(?:[\s_-]|$)/i.test(markers) ||
-                flowCaption.test(label) ? 'flow' :
+                flowCaption.test(label) || formInstruction ? 'flow' :
                 node.matches(menuMarker) || node.closest(menuMarker) ||
                 /(?:^|[\s_-])(?:list|listmessage|singleselect)(?:[\s_-]|$)|single[-_ ]select|message[-_ ]menu[-_ ]button|menu[-_ ](?:list|options|button)/i.test(markers) ||
                 /^(?:listbox|menu|true)$/.test(popup) || controlled && isMenuScreen(controlled) ||
@@ -688,7 +699,17 @@
     function pickedState(node) {
         if (node.matches('input[type="radio"], input[type="checkbox"]')) return node.checked;
         const aria = node.getAttribute('aria-checked') ?? node.getAttribute('aria-selected') ?? node.getAttribute('aria-pressed');
-        return aria === null ? node.querySelector('input[type="radio"], input[type="checkbox"]')?.checked ?? null : aria === 'true';
+        if (aria !== null) return aria === 'true';
+        const data = node.getAttribute('data-checked') ?? node.getAttribute('data-selected') ?? node.getAttribute('data-state');
+        if (['true', 'checked', 'selected'].includes(data)) return true;
+        if (['false', 'unchecked', 'unselected'].includes(data)) return false;
+        return node.querySelector('input[type="radio"], input[type="checkbox"]')?.checked ?? null;
+    }
+
+    function choiceTarget(control, value) {
+        if (control.fieldType === 'radio') return true;
+        if (control.fieldType === 'checkbox' && ['true', 'false'].includes(value)) return value === 'true';
+        return null;
     }
 
     function setField(control, value) {
@@ -740,11 +761,20 @@
         const reply = ({ options, title, signature }, state) => ({ options, title, signature, state });
         if (request.action === 'interaction-frame-controls')
             return before.options.length ? reply(before, 'interaction-ready') : null;
-        if (before.signature !== request.signature) return reply(before, 'interaction-frame-changed');
+        if (checkingFrameChoice) {
+            const [path, title] = JSON.parse(request.signature);
+            if (path !== location.pathname || title !== before.title) return reply(before, 'interaction-frame-changed');
+        } else if (before.signature !== request.signature) return reply(before, 'interaction-frame-changed');
         const matches = before.options.filter(item => item.kind === request.option?.kind && item.label === request.option.label &&
-            (item.field ?? null) === request.option.field && (item.fieldValue ?? null) === request.option.fieldValue);
+            (item.field ?? null) === request.option.field && (item.fieldType ?? null) === request.option.fieldType &&
+            (item.fieldValue ?? null) === request.option.fieldValue);
         const option = matches.find(item => item.id === request.option.id) || (matches.length === 1 ? matches[0] : null);
         const control = option && before.controls[Number(option.id)];
+        if (checkingFrameChoice) {
+            const desired = control ? choiceTarget(control, request.value) : null;
+            const marked = desired !== null && pickedState(control.node) === desired;
+            return reply(before, marked ? 'interaction-filled' : 'interaction-choice-pending');
+        }
         if (!control || !enabled(control.node)) return reply(before, 'interaction-option-missing');
         if (control.kind === 'field') {
             return setField(control, request.value) ? reply(snapshot(), 'interaction-filled') : reply(before, 'interaction-field-error');
@@ -753,10 +783,11 @@
             selectFieldChoice(control);
             return reply(snapshot(), 'interaction-filled');
         }
-        if (control.fieldType === 'radio' || control.fieldType === 'checkbox') {
-            const desired = control.fieldType === 'radio' || request.value === 'true';
+        const desired = choiceTarget(control, request.value);
+        if (desired !== null) {
             if (pickedState(control.node) !== desired) control.node.click();
-            return pickedState(control.node) === desired ? reply(snapshot(), 'interaction-filled') : reply(before, 'interaction-field-error');
+            return control.node.isConnected && pickedState(control.node) === desired
+                ? reply(snapshot(), 'interaction-filled') : reply(before, 'interaction-choice-pending');
         }
         control.node.click();
         return reply(before, 'interaction-dispatched');
@@ -814,7 +845,78 @@
         return null;
     }
 
+    if (diagnosticProbe) {
+        // Share only structural measurements and fixed labels. Chat text and arbitrary attributes stay in the page.
+        const diagnosticLabels = /^(?:começar|iniciar|start|begin|ver opções|abrir menu|next|continue|continuar|avançar|enviar|send|concluir|submit|fechar|close)$/i;
+        const controlShape = (node) => {
+            const label = labelOf(node);
+            const roles = ['button', 'option', 'menuitem', 'menuitemradio', 'radio', 'checkbox', 'link', 'dialog', 'textbox', 'combobox'];
+            const role = node.getAttribute('role');
+            const box = node.getBoundingClientRect();
+            const styles = getComputedStyle(node);
+            return {
+                tag: ['BUTTON', 'DIV', 'SPAN', 'A', 'INPUT', 'SELECT', 'TEXTAREA', 'IFRAME'].includes(node.tagName) ? node.tagName : 'OTHER',
+                role: roles.includes(role) ? role : null, labelLength: label.length,
+                caption: diagnosticLabels.test(label) ? label.toLowerCase() : flowCaption.test(label) ? 'flow-caption' : menuCaption.test(label) ? 'menu-caption' : null,
+                visible: visible(node), enabled: enabled(node), disabled: Boolean(node.disabled), ariaDisabled: node.getAttribute('aria-disabled') === 'true',
+                width: Math.round(box.width), height: Math.round(box.height),
+                pointer: styles.cursor === 'pointer', centered: styles.textAlign === 'center', handler: typeof node.onclick === 'function',
+                nativeButton: node.matches(semanticButton), plainButton: plainControl(node), excluded: Boolean(node.closest(actionExclusions)),
+                flowMarker: Boolean(node.closest(flowMarker)), quickMarker: Boolean(node.closest(quickMarker)),
+                explicitQuickReply: Boolean(node.closest(markedQuickReply)), menuMarker: Boolean(node.closest(menuMarker)),
+                hasPopup: node.hasAttribute('aria-haspopup'), hasControls: node.hasAttribute('aria-controls'),
+                hasTabIndex: node.hasAttribute('tabindex'), hasTestId: node.hasAttribute('data-testid'),
+                hasIcon: Boolean(node.matches(iconSelector) || node.querySelector(iconSelector)),
+            };
+        };
+        const candidates = (scope, known = []) => {
+            if (!scope) return [];
+            const semantic = [...scope.querySelectorAll(clickable)];
+            const plausible = [...scope.querySelectorAll('span, div')].filter(node =>
+                diagnosticLabels.test(clean(node.textContent)) || plainControl(node));
+            return [...new Set([...known, ...semantic.slice(-22), ...plausible.slice(-16)])].slice(-32).map(controlShape);
+        };
+        const targetRow = request.id ? rows.find(row => row.id === request.id) : null;
+        const recent = rows.filter(row => row.incoming).slice(-4);
+        const inspect = [...new Set([...(targetRow ? [targetRow] : []), ...recent])].map(row => {
+            const parent = row.scope.parentElement;
+            const nearby = parent && parent !== panel && parent.childElementCount <= 12 ? candidates(parent).slice(-18) : [];
+            return {
+                target: row === targetRow, latestIncoming: row === recent.at(-1), incoming: row.incoming, hasNativeId: Boolean(row.key),
+                textLength: row.text.length, rawLength: row.scope.textContent.length,
+                textLooksLikeForm: flowInstructions(oneLine(row.text)), scopeLooksLikeForm: flowInstructions(oneLine(row.scope.textContent)),
+                scopeIsMessageContainer: row.scope.matches(messageContainer), scopeIsNative: row.scope.matches(nativeSelector),
+                scopeHasIgnoredContent: Boolean(row.scope.querySelector(messageChrome)),
+                options: row.options.map(option => ({ kind: option.kind, control: controlShape(option.node) })),
+                candidates: candidates(row.scope, row.options.map(option => option.node)), nearby,
+            };
+        });
+        const existing = activeInteraction;
+        const watch = state.watch;
+        const opened = openScreen();
+        return { state: 'diagnostic-ready', diagnostic: {
+            panel: Boolean(panel), composer: Boolean(editor), header: Boolean(header), identified, nearEnd: nearEnd(),
+            viewport: { width: innerWidth, height: innerHeight, hidden: document.hidden },
+            rowCount: rows.length, incomingCount: rows.filter(row => row.incoming).length,
+            selectedTarget: Boolean(request.id), targetFound: Boolean(targetRow), targetMatchesLatest: Boolean(targetRow && targetRow === recent.at(-1)),
+            watch: watch ? { sameChat: sameChat(watch), expectedToken: watch.token === request.watch,
+                following: watch.followEnd ?? null, baselineRows: watch.previous?.length ?? 0, pending: watch.candidates?.size ?? 0 } : null,
+            tracked: existing ? { mode: existing.mode, sameChat: sameChat(existing), visible: visible(existing.root),
+                targetMatches: Boolean(request.id && existing.rowId === request.id), opening: Boolean(existing.opening), pending: Boolean(existing.pending) } : null,
+            openSurface: opened?.mode ?? null,
+            surfaceControls: opened ? candidates(opened.root) : [],
+            mainCandidates: !recent.length && panel ? candidates(panel).slice(-18) : [],
+            dialogs: activeDialogs().slice(0, 12).map(root => ({ flow: root.matches(flowSurface) || root === flowDrawer,
+                menu: isMenuScreen(root), frames: root.querySelectorAll('iframe').length,
+                fields: root.querySelectorAll(formInputs).length })),
+            inspect,
+        } };
+    }
+
     if (request.action === 'read') return identified ? current() : { state: 'unidentified-chat' };
+
+    if (request.action === 'watch-check')
+        return state.watch?.token === request.token && sameChat(state.watch) ? { state: 'ready' } : { state: 'chat-changed' };
 
     if (request.action === 'watch-start') {
         if (!identified) return { state: 'unidentified-chat' };
@@ -1069,7 +1171,8 @@
                         view = interactionView(ui);
                     }
                 }
-                const selected = view.items.find((item) => item.kind === pending.kind && item.label === pending.label);
+                const selected = view.items.find(item => item.kind === pending.kind && item.label === pending.label &&
+                    item.field === pending.field && item.fieldValue === pending.fieldValue);
                 const selectedState = selected ? pickedState(selected.node) : null;
                 const otherSelected = ui.mode === 'menu' && pending.kind === 'option' &&
                     view.items.some(item => item.kind === 'option' && item !== selected && pickedState(item.node) === true);
@@ -1080,7 +1183,8 @@
                     return { state: 'interaction-confirm', interaction: view.interaction };
                 }
                 if (ui.mode === 'menu' && ['option', 'confirm'].includes(pending.kind)) return { state: 'interaction-dispatched' };
-                if (ui.mode === 'flow' && selectedState !== null && pending.selected !== null && selectedState !== pending.selected) {
+                if (ui.mode === 'flow' && pending.choiceTarget !== null) {
+                    if (selectedState !== pending.choiceTarget) return { state: 'interaction-dispatched' };
                     ui.pending = null;
                     if (ui.watch && state.watch?.token === ui.watch) state.watch.flowScreen = null;
                     return { state: 'interaction-filled', interaction: view.interaction };
@@ -1110,11 +1214,8 @@
             if (changed && ui.watch && state.watch?.token === ui.watch) state.watch.flowScreen = null;
             return showInteraction(ui, 'interaction-filled');
         }
-        if (ui.mode === 'flow' && control.fieldType === 'checkbox' && ['true', 'false'].includes(request.value)) {
-            const desired = request.value === 'true';
-            if (pickedState(control.node) === desired) return showInteraction(ui, 'interaction-filled');
-        }
-        if (ui.mode === 'flow' && control.fieldType === 'radio' && pickedState(control.node) === true)
+        const desired = ui.mode === 'flow' ? choiceTarget(control, request.value) : null;
+        if (desired !== null && pickedState(control.node) === desired)
             return showInteraction(ui, 'interaction-filled');
         if (control.kind === 'menu' || control.kind === 'flow' || request.asMenu && control.kind === 'button') {
             ui.mode = control.kind === 'flow' ? 'flow' : 'menu';
@@ -1128,7 +1229,8 @@
         }
         if (ui.mode === 'message') ui.previousDialogs = new Set(menuRoots());
         ui.pending = { kind: control.kind, label: control.label, signature: view.interaction.signature,
-            confirmBefore: view.items.some((item) => item.kind === 'confirm'), selected: pickedState(control.node),
+            confirmBefore: view.items.some((item) => item.kind === 'confirm'), choiceTarget: desired,
+            field: control.field, fieldValue: control.fieldValue,
             outgoing: new Set(rows.filter((row) => !row.incoming).map((row) => row.id)) };
         if (request.pointerConfirmation && ui.mode === 'menu' && control.kind === 'confirm' &&
             control.node.ownerDocument === document) {

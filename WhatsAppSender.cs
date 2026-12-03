@@ -140,6 +140,7 @@ internal sealed class PageResult
     public PrintFrame? Frame { get; init; }
     public InteractiveView? Interaction { get; init; }
     public FlowFrameLocation? FlowFrame { get; init; }
+    public System.Text.Json.JsonElement? Diagnostic { get; init; }
     internal Func<Task<PageResult>>? Retry { get; set; }
 }
 

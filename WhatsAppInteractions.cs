@@ -3,7 +3,7 @@ using System.Text.Json;
 namespace WhatsBrowser;
 
 internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evaluate, Func<Task>? escape = null,
-    WhatsAppFlowFrames? flowFrames = null, Func<string, object, Task>? dispatch = null)
+    WhatsAppFlowFrames? flowFrames = null, Func<string, object, Task>? dispatch = null, AutomationDiagnostics? diagnostics = null)
 {
     public Task<PageResult> ReadAsync(string? messageId = null, Guid? watch = null) =>
         ReadSurfaceAsync(new { action = "interaction-read", token = Guid.NewGuid(), id = messageId, watch });
@@ -26,23 +26,32 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
             if (!await WhatsAppSender.ClickAsync(dispatch, x, y, isCurrent)) return Failure("canceled");
             result = new PageResult { State = "interaction-dispatched" };
         }
+        var openingFlow = option.Kind == "flow" && view.Kind == "message";
         var waitingForConfirmation = view.Kind == "menu" && option.Kind == "option";
-        var attempts = option.Kind is "flow" or "menu" || asMenu || waitingForConfirmation ? 56 : 22;
+        var attempts = openingFlow ? 112 : option.Kind == "menu" || asMenu || waitingForConfirmation ? 56 : 22;
         result = await WaitForInteractionAsync(view.Token, result, attempts, isCurrent);
         if (result.State is "interaction-opening" or "interaction-dispatched")
-            return Failure(waitingForConfirmation ? "interaction-menu-confirm-missing" : "interaction-unconfirmed");
-        if (result.State != "interaction-frame" || flowFrames is null) return result;
-        for (var attempt = 0; attempt < 6 && result.State == "interaction-frame" && isCurrent(); attempt++)
         {
+            if (view.Kind == "flow" && option.FieldType is ("radio" or "checkbox"))
+                return Failure("interaction-choice-unconfirmed", option.Field);
+            return Failure(waitingForConfirmation ? "interaction-menu-confirm-missing" : "interaction-unconfirmed");
+        }
+        bool StillLoading(PageResult page) => page.State == "interaction-frame" && flowFrames is not null ||
+            openingFlow && page.State == "interaction-ready" && page.Interaction is { Kind: "flow", Options.Count: 0 };
+        var reads = openingFlow ? 26 : 6;
+        for (var attempt = 0; attempt < reads && StillLoading(result); attempt++)
+        {
+            if (!isCurrent()) return Failure("canceled");
             if (attempt > 0)
             {
                 await Task.Delay(140);
                 if (!isCurrent()) return Failure("canceled");
                 result = await evaluate(new { action = "interaction-frame-target", token = view.Token });
             }
-            result = await flowFrames.ReadAsync(result);
+            if (flowFrames is not null) result = await flowFrames.ReadAsync(result);
         }
-        return result;
+        return openingFlow && result.Interaction is { Kind: "flow", Options.Count: 0 } && result.State == "interaction-ready"
+            ? Failure("interaction-flow-no-fields") : result;
     }
 
     private async Task<PageResult> WaitForInteractionAsync(Guid token, PageResult result, int attempts, Func<bool> isCurrent)
@@ -189,14 +198,45 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
         {
             if (view.Options.Any(option => RuleEngine.MenuTrigger(menuTrigger, option)))
                 return await OpenMenuAsync(view, menuTrigger, isCurrent);
-            if (openForm)
-            {
-                var forms = view.Options.Where(option => option.Kind == "flow").Take(2).ToArray();
-                if (forms.Length == 1) return await UseAsync(view, forms[0], "", isCurrent);
-                if (forms.Length > 1) return Failure("interaction-ambiguous");
-            }
         }
+        var hasFlow = result.Interaction?.Options.Any(option => option.Kind == "flow") == true ||
+            input.Options?.Any(option => option.Kind == "flow") == true;
+        if (openForm && hasFlow)
+            return await OpenReceivedFlowAsync(result, input, watch, isCurrent);
         return result;
+    }
+
+    private async Task<PageResult> OpenReceivedFlowAsync(PageResult page, IncomingMessage input, Guid? watch, Func<bool> isCurrent)
+    {
+        var attempts = watch is not null && !string.IsNullOrEmpty(input.Id) ? 26 : 1;
+        PageResult Finish(PageResult result, int attempt)
+        {
+            diagnostics?.Record("flow.abrir.resultado", new { watch, target = diagnostics.Reference(input.Id), attempt, result.State });
+            return result;
+        }
+        diagnostics?.Record("flow.abrir", new { watch, target = diagnostics.Reference(input.Id), attempts, page.State });
+        for (var attempt = 0; attempt < attempts; attempt++)
+        {
+            if (!isCurrent()) return Failure("canceled");
+            if (page.Interaction is { Kind: "message" } view)
+            {
+                var openers = view.Options.Where(option => option.Kind == "flow").Take(2).ToArray();
+                if (openers.Length > 1) return Finish(Failure("interaction-ambiguous"), attempt + 1);
+                if (openers.Length == 1)
+                {
+                    var opened = await UseAsync(view, openers[0], "", isCurrent);
+                    // The bridge returns this state before clicking. An uncertain click must not be repeated.
+                    if (opened.State != "interaction-option-missing") return Finish(opened, attempt + 1);
+                }
+            }
+            else if (page.State != "interaction-none") return Finish(page, attempt + 1);
+
+            if (attempt + 1 == attempts) break;
+            await Task.Delay(200);
+            if (!isCurrent()) return Failure("canceled");
+            page = await ReadTargetAsync(input, watch);
+        }
+        return Finish(Failure("interaction-flow-opener-missing"), attempts);
     }
 
     public async Task<PageResult> PreviewAsync(bool openControls, Func<bool> isCurrent)
@@ -284,14 +324,14 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
         if (view is null)
         {
             var read = await ReadTargetAsync(input, watch);
+            if (read.State == "interaction-none" && !input.Id.StartsWith("flow:", StringComparison.Ordinal))
+                read = await OpenReceivedFlowAsync(read, input, watch, isCurrent);
             if (read.State == "interaction-frame" || read.Interaction is not { } current) return read;
             view = current;
         }
         if (view is { Kind: "message" })
         {
-            var openers = view.Options.Where(option => option.Kind == "flow").Take(2).ToArray();
-            if (openers.Length != 1) return Failure(openers.Length == 0 ? "interaction-option-missing" : "interaction-ambiguous");
-            var form = await UseAsync(view, openers[0], "", isCurrent);
+            var form = await OpenReceivedFlowAsync(new PageResult { State = "interaction-ready", Interaction = view }, input, watch, isCurrent);
             if (form.State != "interaction-ready" || form.Interaction is not { Kind: "flow" } opened) return form;
             view = opened;
         }
@@ -304,6 +344,13 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
             answers = names.Zip(fields.EnumerateArray(), (name, value) => (name, value)).ToArray();
         }
         else answers = fields.EnumerateObject().Select(property => (property.Name, property.Value)).ToArray();
+
+        diagnostics?.Record("flow.campos", new
+        {
+            watch, mode = fields.ValueKind.ToString(),
+            available = RuleEngine.FlowFields(view.Options).Select(group => new { field = diagnostics.Reference(group.Key), type = group.First().FieldType, choices = group.Count() }).ToArray(),
+            requested = answers.Select(answer => new { field = diagnostics.Reference(answer.Name), type = answer.Value.ValueKind.ToString() }).ToArray(),
+        });
 
         foreach (var field in answers)
             if (FindField(view, field) is null) return Failure("interaction-field-error", field.Name);
@@ -332,6 +379,7 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
         var result = buttons.Length == 1
             ? await UseAsync(view, buttons[0], "", isCurrent)
             : Failure(advanceOnly ? "interaction-next-missing" : "interaction-submit-missing");
+        diagnostics?.Record("flow.avancar", new { view.Token, advanceOnly, matches = buttons.Length, result.State });
         if (buttons.Length == 0 || result.State == "interaction-option-missing")
             result.Retry = () => WithCurrentViewAsync(view, isCurrent, current => SubmitFlowAsync(current, advanceOnly, isCurrent));
         return result;
