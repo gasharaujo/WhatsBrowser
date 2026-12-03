@@ -52,6 +52,7 @@ O script recebe `Message` com o texto original, `options` com pares `[rótulo, d
 - `menu(2)` ou `munu(2)` escolhe a segunda opção. Se for uma lista, a automação a abre e confirma a escolha quando o WhatsApp apresenta um botão de confirmação.
 - `flow()` preserva os valores dos campos e aciona o botão de avanço. Na tela de confirmação, também usa **Enviar**.
 - `sleep(2)` pausa por dois segundos entre as ações. Aceita frações de segundo, como `sleep(0.5)`. A simulação mostra a pausa prevista.
+- Se uma ação falhar e puder ser retomada, a execução tenta mais uma vez após cinco segundos. Quando o envio já tiver sido acionado, o app mantém o estado da confirmação.
 - `flow({Nome: "Ana"})` preenche o campo e usa o botão de avanço ou envio quando ele pode ser identificado.
 - `flow("Ana", "resposta 2")` preenche os campos na ordem em que aparecem na tela atual. Aceita textos, números e valores booleanos. Campos após a última resposta mantêm seus valores.
 - `setvar("pedido", {cliente: {nome: "Ana"}})` disponibiliza `{{pedido[cliente][nome]}}` no texto, nas condições e na seleção de opção. As variáveis duram até o fim da execução.

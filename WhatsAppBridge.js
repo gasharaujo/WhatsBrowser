@@ -987,6 +987,9 @@
         }
         if (!ui || ui.token !== request.token || !sameChat(ui)) return { state: 'chat-changed' };
 
+        if (request.action === 'interaction-snapshot')
+            return ui.mode === 'message' || visible(ui.root) ? showInteraction(ui) : { state: 'interaction-none' };
+
         if (request.action === 'interaction-frame-target') {
             if (ui.mode !== 'flow') return { state: 'interaction-none' };
             if (!visible(ui.root)) ui.root = screenFrom(ui);
@@ -1068,8 +1071,10 @@
                 }
                 const selected = view.items.find((item) => item.kind === pending.kind && item.label === pending.label);
                 const selectedState = selected ? pickedState(selected.node) : null;
+                const otherSelected = ui.mode === 'menu' && pending.kind === 'option' &&
+                    view.items.some(item => item.kind === 'option' && item !== selected && pickedState(item.node) === true);
                 if (ui.mode === 'menu' && pending.kind === 'option' && view.items.some((item) => item.kind === 'confirm') &&
-                    (selectedState === true || !pending.confirmBefore)) {
+                    !otherSelected && (selectedState === true || !pending.confirmBefore)) {
                     ui.pending = null;
                     ui.menuSelection = pending.label;
                     return { state: 'interaction-confirm', interaction: view.interaction };
@@ -1127,10 +1132,13 @@
             outgoing: new Set(rows.filter((row) => !row.incoming).map((row) => row.id)) };
         if (request.pointerConfirmation && ui.mode === 'menu' && control.kind === 'confirm' &&
             control.node.ownerDocument === document) {
+            if (ui.menuSelection && view.items.some(item => item.kind === 'option' &&
+                item.label !== ui.menuSelection && pickedState(item.node) === true))
+                return { state: 'interaction-menu-selection-changed' };
             control.node.scrollIntoView({ block: 'nearest', inline: 'nearest' });
             const rect = control.node.getBoundingClientRect();
             const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
-            if (!control.node.contains(document.elementFromPoint(x, y))) return { state: 'interaction-unconfirmed' };
+            if (!control.node.contains(document.elementFromPoint(x, y))) return { state: 'interaction-menu-confirm-obscured' };
             return { state: 'click-target', x, y };
         }
         control.node.click();

@@ -544,9 +544,9 @@ internal sealed class MainWindow : Form
             if (step.ConsumesInput && message.Id.Length > 0) active.Handled.Add(message.Id);
 
             var submitted = false;
-            async Task<bool> ApplyAsync(Task<PageResult> action)
+            async Task<bool> ApplyAsync(Func<Task<PageResult>> action)
             {
-                var result = await action;
+                var result = await WhatsAppBlockActions.RunWithRetryAsync(action, IsCurrent, SetStatus);
                 if (!Accept(result)) return false;
                 if (result.State.StartsWith("interaction-", StringComparison.Ordinal)) formOpenedForReading = false;
                 submitted |= result.State == "submitted";
@@ -567,13 +567,13 @@ internal sealed class MainWindow : Form
             foreach (var command in step.Commands)
             {
                 if (command.Kind == "send" && !await DismissContextAsync(beforeSendingText: true)) return;
-                if (!await ApplyAsync(blockActions.CommandAsync(command, view, message, active.Token, IsCurrent))) return;
+                if (!await ApplyAsync(() => blockActions.CommandAsync(command, view, message, active.Token, IsCurrent))) return;
             }
             if (step.Branch is { } branch && WhatsAppBlockActions.NeedsWhatsApp(branch))
             {
                 if (branch.Action == ReplyAction.Text && !await DismissContextAsync(beforeSendingText: true)) return;
                 var branchView = branch.Action == ReplyAction.SelectOption ? view : null;
-                if (!await ApplyAsync(blockActions.BranchAsync(branch, branchView, message, active.Token, IsCurrent))) return;
+                if (!await ApplyAsync(() => blockActions.BranchAsync(branch, branchView, message, active.Token, IsCurrent))) return;
             }
             var advance = run.Advance(step);
             SetStatus(step.Branch is not { } picked
@@ -684,6 +684,8 @@ internal sealed class MainWindow : Form
         "interaction-no-options" => "A última mensagem recebida está disponível acima. Nenhum controle interativo foi detectado nela.",
         "interaction-confirm" => "A opção foi escolhida. Confirme o envio na lista de controles.",
         "interaction-menu-confirm-missing" => "O botão de confirmação da lista não ficou disponível após a seleção.",
+        "interaction-menu-confirm-obscured" => "O botão de confirmação da lista está coberto.",
+        "interaction-menu-selection-changed" => "A opção selecionada mudou antes da confirmação.",
         "interaction-filled" => "Valor aplicado ao formulário.",
         "interaction-complete" => "O WhatsApp concluiu a interação.",
         "interaction-ambiguous" => "Mais de um controle corresponde ao rótulo. Escolha manualmente na aba Interações.",

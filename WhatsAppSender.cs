@@ -6,6 +6,14 @@ internal sealed class WhatsAppSender(Func<object, Task<PageResult>> evaluate, Fu
 {
     public async Task<PageResult> SendAsync(string reply, Guid? watch, string? id, Func<bool> isCurrent)
     {
+        if (!isCurrent()) return Canceled();
+        PageResult BeforeDispatch(PageResult result)
+        {
+            if (watch is not null && result.State is ("no-chat" or "focus-failed" or "insert-failed"))
+                result.Retry = () => SendAsync(reply, watch, id, isCurrent);
+            return result;
+        }
+
         var token = Guid.NewGuid();
         var start = await evaluate(new { action = "begin-send", token, reply, watch, id, allowMatchingDraft = watch is null });
         if (!isCurrent()) return Canceled();
@@ -19,10 +27,10 @@ internal sealed class WhatsAppSender(Func<object, Task<PageResult>> evaluate, Fu
                 var fallback = await evaluate(new { action = "insert-fallback", token });
                 start = fallback.State == "check-input" ? await WaitForInputAsync(token, isCurrent) : fallback;
             }
-            if (start.State == "empty") return new PageResult { State = "insert-failed" };
+            if (start.State == "empty") return BeforeDispatch(new PageResult { State = "insert-failed" });
         }
         if (!isCurrent()) return Canceled();
-        if (start.State != "prepared") return start;
+        if (start.State != "prepared") return BeforeDispatch(start);
 
         for (var i = 0; i < 3; i++)
         {
@@ -132,6 +140,7 @@ internal sealed class PageResult
     public PrintFrame? Frame { get; init; }
     public InteractiveView? Interaction { get; init; }
     public FlowFrameLocation? FlowFrame { get; init; }
+    internal Func<Task<PageResult>>? Retry { get; set; }
 }
 
 internal sealed record IncomingMessage(string Id, string Text, List<InteractiveOption>? Options = null);

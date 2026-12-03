@@ -32,6 +32,17 @@ internal sealed class WhatsAppBlockActions(WhatsAppInteractions interactions,
         return new PageResult { State = "canceled" };
     }
 
+    internal static async Task<PageResult> RunWithRetryAsync(Func<Task<PageResult>> action, Func<bool> isCurrent, Action<string> report)
+    {
+        if (!isCurrent()) return new PageResult { State = "canceled" };
+        var result = await action();
+        if (result.Retry is not { } retry || !isCurrent()) return result;
+        report("A ação falhou. Nova tentativa em 5 segundos…");
+        var wait = await SleepAsync(5, isCurrent);
+        if (wait.State == "canceled" || !isCurrent()) return new PageResult { State = "canceled" };
+        return await retry();
+    }
+
     public Task<PageResult> BranchAsync(ReplyRule branch, InteractiveView? view, IncomingMessage message,
         Guid token, Func<bool> isCurrent) => branch.Action switch
     {
@@ -67,7 +78,7 @@ internal sealed class WhatsAppBlockActions(WhatsAppInteractions interactions,
                 view = null;
             }
             report($"Executando no WhatsApp · {label}…");
-            var result = await apply();
+            var result = await RunWithRetryAsync(apply, isCurrent, report);
             if (!isCurrent()) throw new InvalidOperationException("Execução interrompida.");
             lastStatus = describe(result);
             if (!Succeeded(result))

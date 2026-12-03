@@ -28,12 +28,7 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
         }
         var waitingForConfirmation = view.Kind == "menu" && option.Kind == "option";
         var attempts = option.Kind is "flow" or "menu" || asMenu || waitingForConfirmation ? 56 : 22;
-        for (var attempt = 0; attempt < attempts && result.State is "interaction-opening" or "interaction-dispatched"; attempt++)
-        {
-            await Task.Delay(90);
-            if (!isCurrent()) return Failure("canceled");
-            result = await evaluate(new { action = "interaction-status", token = view.Token });
-        }
+        result = await WaitForInteractionAsync(view.Token, result, attempts, isCurrent);
         if (result.State is "interaction-opening" or "interaction-dispatched")
             return Failure(waitingForConfirmation ? "interaction-menu-confirm-missing" : "interaction-unconfirmed");
         if (result.State != "interaction-frame" || flowFrames is null) return result;
@@ -48,6 +43,41 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
             result = await flowFrames.ReadAsync(result);
         }
         return result;
+    }
+
+    private async Task<PageResult> WaitForInteractionAsync(Guid token, PageResult result, int attempts, Func<bool> isCurrent)
+    {
+        for (var attempt = 0; attempt < attempts && result.State is "interaction-opening" or "interaction-dispatched"; attempt++)
+        {
+            await Task.Delay(90);
+            if (!isCurrent()) return Failure("canceled");
+            result = await evaluate(new { action = "interaction-status", token });
+        }
+        return result;
+    }
+
+    private async Task<PageResult> WithCurrentViewAsync(InteractiveView expected, Func<bool> isCurrent,
+        Func<InteractiveView, Task<PageResult>> action)
+    {
+        if (!isCurrent()) return Failure("canceled");
+        var snapshot = await ReadSurfaceAsync(new { action = "interaction-snapshot", token = expected.Token });
+        if (!isCurrent()) return Failure("canceled");
+        if (snapshot.Interaction is not { } current || snapshot.State == "interaction-frame") return snapshot;
+        if (current.Kind != expected.Kind) return Failure("chat-changed");
+        if (expected.Kind == "flow" && (expected.Title != current.Title ||
+            !FormFields(expected).SequenceEqual(FormFields(current))))
+            return Failure("interaction-frame-changed");
+        return await action(current);
+    }
+
+    private static IEnumerable<(string Name, string? Type)> FormFields(InteractiveView view) =>
+        RuleEngine.FlowFields(view.Options).Select(group => (group.Key, group.First().FieldType));
+
+    private static InteractiveOption? FindSameOption(InteractiveView view, InteractiveOption previous)
+    {
+        var matches = view.Options.Where(option => option.Kind == previous.Kind && option.Field == previous.Field &&
+            option.FieldValue == previous.FieldValue && RuleEngine.SameLabel(option.Label, previous.Label)).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0] : null;
     }
 
     public async Task<PageResult> ExecuteAsync(ReplyRule rule, IncomingMessage message, Guid watch, Func<bool> isCurrent,
@@ -75,8 +105,14 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
             ReplyAction.FlowField => option.Kind == "field",
             _ => false,
         }) && RuleEngine.SameLabel(option.Label, rule.Reply)).ToArray();
-        if (matches.Length != 1) return Failure(matches.Length == 0 ? "interaction-option-missing" : "interaction-ambiguous");
-        return await UseAsync(view, matches[0], rule.Value, isCurrent);
+        if (matches.Length == 0)
+            return Failure("interaction-option-missing", retry: () =>
+                WithCurrentViewAsync(view, isCurrent, current => ExecuteAsync(rule, message, watch, isCurrent, current)));
+        if (matches.Length != 1) return Failure("interaction-ambiguous");
+        var used = await UseAsync(view, matches[0], rule.Value, isCurrent);
+        if (used.State == "interaction-option-missing")
+            used.Retry = () => WithCurrentViewAsync(view, isCurrent, current => ExecuteAsync(rule, message, watch, isCurrent, current));
+        return used;
     }
 
     private async Task<PageResult> ChooseMenuItemAsync(InteractiveView view, ReplyRule rule, Func<bool> isCurrent)
@@ -89,19 +125,46 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
         }
         if (view.Kind != "menu") return Failure("interaction-none");
         var matches = view.Options.Where(option => option.Kind == "option" && RuleEngine.SameLabel(option.Label, rule.Reply)).ToArray();
-        if (matches.Length != 1) return Failure(matches.Length == 0 ? "interaction-option-missing" : "interaction-ambiguous");
+        if (matches.Length == 0)
+            return Failure("interaction-option-missing", retry: () =>
+                WithCurrentViewAsync(view, isCurrent, current => ChooseMenuItemAsync(current, rule, isCurrent)));
+        if (matches.Length != 1) return Failure("interaction-ambiguous");
         return await SelectMenuItemAsync(view, matches[0], isCurrent);
     }
 
     private async Task<PageResult> SelectMenuItemAsync(InteractiveView list, InteractiveOption option, Func<bool> isCurrent)
     {
         var choice = await UseAsync(list, option, "", isCurrent);
+        if (choice.State == "interaction-menu-confirm-missing")
+        {
+            choice.Retry = async () =>
+            {
+                var resumed = await WaitForInteractionAsync(list.Token, new PageResult { State = "interaction-dispatched" }, 22, isCurrent);
+                return resumed.State == "interaction-dispatched" ? choice : await ConfirmMenuChoiceAsync(resumed, isCurrent);
+            };
+            return choice;
+        }
+        if (choice.State == "interaction-option-missing")
+        {
+            choice.Retry = () => WithCurrentViewAsync(list, isCurrent, current =>
+                FindSameOption(current, option) is { } available
+                    ? SelectMenuItemAsync(current, available, isCurrent) : Task.FromResult(choice));
+        }
+        return await ConfirmMenuChoiceAsync(choice, isCurrent);
+    }
+
+    private async Task<PageResult> ConfirmMenuChoiceAsync(PageResult choice, Func<bool> isCurrent)
+    {
         if (choice.State == "interaction-complete") return choice;
         if (choice.State != "interaction-confirm" || choice.Interaction is not { } confirmView)
             return choice.State == "interaction-ready" ? Failure("interaction-unconfirmed") : choice;
         var confirm = confirmView.Options.Where(option => option.Kind == "confirm").ToArray();
         if (confirm.Length != 1) return Failure("interaction-ambiguous");
-        return await UseAsync(confirmView, confirm[0], "", isCurrent);
+        var result = await UseAsync(confirmView, confirm[0], "", isCurrent);
+        if (result.State == "interaction-menu-confirm-obscured")
+            result.Retry = () => WithCurrentViewAsync(confirmView, isCurrent, current =>
+                ConfirmMenuChoiceAsync(new PageResult { State = "interaction-confirm", Interaction = current }, isCurrent));
+        return result;
     }
 
     private Task<PageResult> OpenMenuAsync(InteractiveView view, string trigger, Func<bool> isCurrent)
@@ -193,9 +256,20 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
             view = opened;
         }
         var option = RuleEngine.ResolveOption(view.Options, selection);
-        if (option is null) return Failure("interaction-option-missing");
-        if (view.Kind == "menu") return await SelectMenuItemAsync(view, option, isCurrent);
+        if (option is null)
+            return Failure("interaction-option-missing", retry: () =>
+                WithCurrentViewAsync(view, isCurrent, current => SelectAsync(current, input, watch, selection, isCurrent)));
+        return view.Kind == "menu" ? await SelectMenuItemAsync(view, option, isCurrent) :
+            await SelectMessageOptionAsync(view, option, selection, isCurrent);
+    }
+
+    private async Task<PageResult> SelectMessageOptionAsync(InteractiveView view, InteractiveOption option, string selection, Func<bool> isCurrent)
+    {
         var selected = await UseAsync(view, option, "", isCurrent);
+        if (selected.State == "interaction-option-missing")
+            selected.Retry = () => WithCurrentViewAsync(view, isCurrent, current =>
+                FindSameOption(current, option) is { } available
+                    ? SelectMessageOptionAsync(current, available, selection, isCurrent) : Task.FromResult(selected));
         if (selected.Interaction is not { Kind: "menu" } revealed || !int.TryParse(selection, out _)) return selected;
         var item = RuleEngine.ResolveOption(revealed.Options, selection);
         return item is not null
@@ -243,7 +317,11 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
             if (filled.State is not ("interaction-filled" or "interaction-ready")) return filled;
             if (filled.Interaction is { Kind: "flow" } updated) view = updated;
         }
-        var advanceOnly = RuleEngine.FlowAdvanceOnly(fields);
+        return await SubmitFlowAsync(view, RuleEngine.FlowAdvanceOnly(fields), isCurrent);
+    }
+
+    private async Task<PageResult> SubmitFlowAsync(InteractiveView view, bool advanceOnly, Func<bool> isCurrent)
+    {
         var controls = view.Options.Where(option => option.Kind == "control" && option.FieldType is null);
         var buttons = controls.Where(option => SubmitLabels.Any(label => RuleEngine.SameLabel(label, option.Label))).ToArray();
         if (advanceOnly)
@@ -251,9 +329,12 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
             var next = buttons.Where(option => NextLabels.Any(label => RuleEngine.SameLabel(label, option.Label))).ToArray();
             if (next.Length > 0) buttons = next;
         }
-        return buttons.Length == 1
+        var result = buttons.Length == 1
             ? await UseAsync(view, buttons[0], "", isCurrent)
             : Failure(advanceOnly ? "interaction-next-missing" : "interaction-submit-missing");
+        if (buttons.Length == 0 || result.State == "interaction-option-missing")
+            result.Retry = () => WithCurrentViewAsync(view, isCurrent, current => SubmitFlowAsync(current, advanceOnly, isCurrent));
+        return result;
     }
 
     private static readonly string[] NextLabels = ["Avançar", "Continuar", "Próximo", "Próxima", "Próxima etapa", "Seguinte",
@@ -290,5 +371,6 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
         return Failure("interaction-unconfirmed");
     }
 
-    private static PageResult Failure(string state, string? detail = null) => new() { State = state, Title = detail };
+    private static PageResult Failure(string state, string? detail = null, Func<Task<PageResult>>? retry = null) =>
+        new() { State = state, Title = detail, Retry = retry };
 }
