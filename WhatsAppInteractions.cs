@@ -190,6 +190,19 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
             ? ReadSurfaceAsync(new { action = "interaction-flow", watch })
             : ReadAsync(input.Id, watch);
 
+    public async Task<PageResult> WaitForMessageOptionsAsync(IncomingMessage input, Guid watch, Func<bool> isCurrent)
+    {
+        var result = Failure("canceled");
+        for (var attempt = 0; attempt < 10 && isCurrent(); attempt++)
+        {
+            if (attempt > 0) await Task.Delay(225);
+            if (!isCurrent()) break;
+            result = await ReadTargetAsync(input, watch);
+            if (result.State is not ("interaction-none" or "interaction-no-options")) break;
+        }
+        return isCurrent() ? result : Failure("canceled");
+    }
+
     public async Task<PageResult> ReadOptionsAsync(IncomingMessage input, Guid? watch, Func<bool> isCurrent, string menuTrigger = "", bool openForm = false)
     {
         if (!isCurrent()) return Failure("canceled");

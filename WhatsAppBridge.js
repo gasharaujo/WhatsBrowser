@@ -97,7 +97,8 @@
     const menuMarker = '[data-testid*="list-button" i], [data-testid*="list-cta" i], [data-testid*="list-msg-cta" i], ' +
         '[data-testid*="list-message-button" i], [data-testid*="list-msg-button" i], [data-testid*="list-message-cta" i], ' +
         '[data-testid*="single-select-button" i], [data-testid*="singleselectbutton" i], [data-button-type="list" i], ' +
-        '[data-button-type="single_select" i], [data-action-type="single_select" i]';
+        '[data-button-type="single_select" i], [data-button-type="single-select" i], [data-action-type="single_select" i], ' +
+        '[data-action-type="single-select" i], [data-action-type="list" i], [data-testid*="list-launch" i]';
     const flowMarker = '[data-testid*="flow-button" i], [data-testid*="flow-cta" i], [data-testid*="flow-launch" i], ' +
         '[data-button-type="flow" i], [data-action-type="flow" i], [data-interactive-type="flow" i]';
     const quickMarker = '[data-testid*="quick-reply" i], [data-testid*="reply-button" i], [data-button-type="quick_reply" i], [data-testid*="interactive-button" i]';
@@ -105,20 +106,25 @@
     const semanticButton = 'button, [role="button"], [tabindex="0"], [data-tab], [aria-haspopup], [aria-controls]';
     const clickable = `${semanticButton}, ${actionMarker}`;
     const iconSelector = '[data-icon], [data-testid*="icon" i]';
-    const menuCaption = /^(?:(?:ver|abrir|mostrar) (?:a |o |as )?(?:lista|menu|opções)|(?:escolha|escolher|selecionar|selecione) (?:uma )?opção|(?:view|open|show) (?:the )?(?:list|menu|options)|choose an option)$/i;
+    const messageIconSelector = `${iconSelector}, svg[aria-label], svg title, svg use`;
+    const iconNames = (node) => [node.getAttribute('data-icon'), node.getAttribute('data-testid'), node.getAttribute('aria-label'),
+        node.getAttribute('href'), node.getAttribute('xlink:href'), node.matches('svg title') ? node.textContent : null].filter(Boolean);
+    const menuCaption = /^(?:(?:ver|veja|abrir|mostrar|visualizar) (?:a |o |as )?(?:lista|menu|(?:mais )?op[çc][õo]es)|(?:escolha|escolher|selecionar|selecione) (?:uma |a |um |o )?(?:op[çc][ãa]o|item)|(?:view|open|show) (?:the )?(?:list|menu|(?:more )?options)|(?:choose|select) (?:an? )?(?:option|item))[.!…]?$/i;
+    const opensMenu = (caption) => menuCaption.test(oneLine(caption));
     const menuPrompt = /^(?:escolher|escolha|selecionar|selecione|ver|visualizar|mostrar|choose|select|view)\s/i;
     const flowCaption = /^(?:(?:abrir|iniciar|preencher|responder|continuar)\s+(?:(?:o|a)\s+)?(?:formulário|cadastro|ficha)|open form|open flow|fill out form|ver resposta|view response)$/i;
     const flowStartCaption = /^(?:começar|iniciar|start|begin)$/i;
     const markedQuickReply = '[data-button-type="quick_reply" i], [data-testid*="quick-reply" i]';
     const flowInstructions = (text) => /\b(?:preencha|responda|informe)\b/i.test(text) &&
         /\b(?:formulário|dados (?:do|da) (?:veículo|cliente|vendedor))\b/i.test(text);
-    const menuIcon = /list|single[-_ ]?select/i;
+    const menuIcon = /(?:^|[\s_:#-])(?:list|listmessage|single[-_ ]?select)(?:[\s_:#-]|$)/i;
+    const isMenuIcon = (node) => iconNames(node).some((name) => menuIcon.test(name));
     const menuItems = '[data-testid*="list-message-row" i], [data-testid*="list-row" i], [data-testid*="list-message-item" i], ' +
         '[data-testid*="single-select-item" i], [role="option"], [role="radio"], [role="menuitem"], [role="menuitemradio"]';
     const menuRows = `${menuItems}, input[type="radio"]`;
     const captionNodes = (scope, messageScope = scope) => [...scope.querySelectorAll('span, div')].filter((node) => {
-        const text = clean(node.textContent);
-        return text.length <= 60 && (menuCaption.test(text) || flowCaption.test(text) ||
+        const text = oneLine(node.textContent);
+        return text.length <= 60 && (opensMenu(text) || flowCaption.test(text) ||
             flowStartCaption.test(text) && flowInstructions(oneLine(messageScope.textContent)) ||
             menuPrompt.test(text) && (node.querySelector('svg') || node.parentElement?.querySelector('svg')));
     });
@@ -230,14 +236,16 @@
         let scope = native && (!direction || native.contains(direction)) ? native : direction || element;
         const singleMessage = (wrapper) => !wrapper.querySelector('header, footer, [role="log"], [role="grid"]') &&
             [...wrapper.querySelectorAll(nativeSelector)].every((node) => node === native || scope.contains(node)) &&
-            [...wrapper.querySelectorAll(directionSelector)].every((node) => node === direction || scope.contains(node));
+            [...wrapper.querySelectorAll(directionSelector)].every((node) => node === direction || scope.contains(node)) &&
+            [...wrapper.querySelectorAll(messageContainer)].every((node) => scope.contains(node) || node.contains(scope));
         const wrapper = scope.closest(messageContainer);
         if (wrapper && singleMessage(wrapper)) scope = wrapper;
-        else if (scope.parentElement && scope.parentElement !== panel && scope.parentElement.childElementCount <= 8) {
-            const siblingActions = [...scope.parentElement.children].some((node) => node !== scope &&
-                !node.closest(excluded) && (node.matches(clickable) || node.querySelector(clickable) ||
+        for (let parent = scope.parentElement, depth = 0; parent && parent !== panel && depth < 4; parent = parent.parentElement, depth++) {
+            if (parent.childElementCount > 8 || !singleMessage(parent)) break;
+            const siblingActions = [...parent.children].some((node) => !node.contains(scope) && !node.closest(excluded) &&
+                (node.matches(clickable) || node.querySelector(clickable) || opensMenu(labelOf(node)) ||
                     captionNodes(node, scope).length || plainControl(node) || [...node.querySelectorAll('div, span')].some(plainControl)));
-            if (siblingActions && singleMessage(scope.parentElement)) scope = scope.parentElement;
+            if (siblingActions) scope = parent;
         }
         const row = [direction, scope, element].find(visible) || [...scope.children].find(visible);
         return { id, key: parts?.[2] || '', row, scope, incoming };
@@ -302,7 +310,7 @@
                     compatibleCardBody(node.getBoundingClientRect(), aligned));
             if (!body) continue;
             const text = content(scope, controls);
-            if (!text || menuCaption.test(text)) continue;
+            if (!text || opensMenu(text)) continue;
             const onIncomingSide = surface.right - aligned.right - (aligned.left - surface.left) > 24;
             const message = identify(scope);
             if (message.incoming === false || message.incoming === null && !onIncomingSide) return null;
@@ -349,11 +357,11 @@
     function messageControls(scope) {
         const options = [];
         const captions = new Set(captionNodes(scope));
-        const candidates = new Set([...scope.querySelectorAll(`${clickable}, ${iconSelector}`), ...captions,
+        const candidates = new Set([...scope.querySelectorAll(`${clickable}, ${messageIconSelector}`), ...captions,
             ...[...scope.querySelectorAll('div, span')].filter(plainControl)]);
         for (const candidate of candidates) {
             let ancestor = plainControl(candidate) ? candidate : candidate.closest(clickable);
-            const listIcon = candidate.matches(iconSelector) && menuIcon.test(`${candidate.getAttribute('data-icon')} ${candidate.getAttribute('data-testid')}`);
+            const listIcon = candidate.matches(messageIconSelector) && isMenuIcon(candidate);
             if (!ancestor && (listIcon || captions.has(candidate))) {
                 const caption = captions.has(candidate) ? clean(candidate.textContent) : "";
                 let handler = null;
@@ -371,25 +379,25 @@
                 options.some((item) => item.node.contains(node) || node.contains(item.node))) continue;
             const label = labelOf(node);
             const testId = `${node.getAttribute('data-testid') || ''} ${node.closest(actionMarker)?.getAttribute('data-testid') || ''}`;
-            const icons = [node, ...node.querySelectorAll(iconSelector)].flatMap((icon) =>
+            const icons = [...node.querySelectorAll(iconSelector)].flatMap((icon) =>
                 [icon.getAttribute('data-icon'), icon.getAttribute('data-testid')]).filter(Boolean).join(' ');
             const markers = `${testId} ${node.className || ''} ${icons}`;
             if (!label || /msg-menu|context-menu|down-context|reaction|forward|retry|download|play|pause|call|open-link|external-link|cta[-_]?url|location|payment|catalog/i.test(markers) ||
                 /^(?:menu (?:d[ae] )?mensagem|mais opções|more options|message menu|encaminhar|forward|reagir|react|baixar|download|ligar|call|abrir link|open link)$/i.test(label)) continue;
             const popup = node.getAttribute('aria-haspopup');
             const controlled = document.getElementById(node.getAttribute('aria-controls') || '');
-            const listInstruction = menuPrompt.test(label) &&
-                !node.closest(markedQuickReply) &&
+            const quick = node.closest(markedQuickReply);
+            const listIconPresent = [...node.querySelectorAll(messageIconSelector)].some(isMenuIcon);
+            const listInstruction = menuPrompt.test(oneLine(label)) &&
                 (/\b(?:na lista|da lista|lista a seguir|lista abaixo|from the list|list below)\b/i.test(clean(scope.textContent)) ||
                     node.querySelector('svg') && /\b(?:lista|list|opções|options)\b/i.test(clean(scope.textContent)));
-            const formInstruction = flowStartCaption.test(label) && !node.closest(markedQuickReply) &&
+            const formInstruction = flowStartCaption.test(label) && !quick &&
                 flowInstructions(oneLine(content(scope, [{ node }])));
             const kind = node.closest(flowMarker) || /(?:^|[\s_-])(?:flows?|form)(?:[\s_-]|$)/i.test(markers) ||
                 flowCaption.test(label) || formInstruction ? 'flow' :
-                node.matches(menuMarker) || node.closest(menuMarker) ||
-                /(?:^|[\s_-])(?:list|listmessage|singleselect)(?:[\s_-]|$)|single[-_ ]select|message[-_ ]menu[-_ ]button|menu[-_ ](?:list|options|button)/i.test(markers) ||
-                /^(?:listbox|menu|true)$/.test(popup) || controlled && isMenuScreen(controlled) ||
-                menuCaption.test(label) || listInstruction
+                node.closest(menuMarker) || !quick &&
+                (listIconPresent || menuIcon.test(markers) || /message[-_ ]menu[-_ ]button|menu[-_ ](?:list|options|button)/i.test(markers) ||
+                    /^(?:listbox|menu|true)$/.test(popup) || controlled && isMenuScreen(controlled) || opensMenu(label) || listInstruction)
                     ? 'menu' : 'button';
             if (kind === 'button' && !node.matches(`button, [role="button"], ${quickMarker}`) && !plainControl(node) &&
                 !((node.matches('[tabindex="0"], [data-tab]') && typeof node.onclick === 'function')))
@@ -977,7 +985,7 @@
             return {
                 tag: ['BUTTON', 'DIV', 'SPAN', 'A', 'INPUT', 'SELECT', 'TEXTAREA', 'IFRAME'].includes(node.tagName) ? node.tagName : 'OTHER',
                 role: roles.includes(role) ? role : null, labelLength: label.length,
-                caption: diagnosticLabels.test(label) ? label.toLowerCase() : flowCaption.test(label) ? 'flow-caption' : menuCaption.test(label) ? 'menu-caption' : null,
+                caption: diagnosticLabels.test(label) ? label.toLowerCase() : flowCaption.test(label) ? 'flow-caption' : opensMenu(label) ? 'menu-caption' : null,
                 visible: visible(node), enabled: enabled(node), disabled: Boolean(node.disabled), ariaDisabled: node.getAttribute('aria-disabled') === 'true',
                 width: Math.round(box.width), height: Math.round(box.height),
                 pointer: styles.cursor === 'pointer', centered: styles.textAlign === 'center', handler: typeof node.onclick === 'function',
@@ -986,7 +994,8 @@
                 explicitQuickReply: Boolean(node.closest(markedQuickReply)), menuMarker: Boolean(node.closest(menuMarker)),
                 hasPopup: node.hasAttribute('aria-haspopup'), hasControls: node.hasAttribute('aria-controls'),
                 hasTabIndex: node.hasAttribute('tabindex'), hasTestId: node.hasAttribute('data-testid'),
-                hasIcon: Boolean(node.matches(iconSelector) || node.querySelector(iconSelector)),
+                hasIcon: Boolean(node.matches(messageIconSelector) || node.querySelector(messageIconSelector)),
+                listIcon: node.matches(messageIconSelector) && isMenuIcon(node) || [...node.querySelectorAll(messageIconSelector)].some(isMenuIcon),
             };
         };
         const candidates = (scope, known = []) => {

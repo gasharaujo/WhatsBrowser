@@ -706,6 +706,7 @@ internal sealed class MainWindow : Form
         var originalOptions = message.Options ?? [];
         IReadOnlyList<InteractiveOption> options = originalOptions;
         var formOpenedForReading = false;
+        var checkedForLateOptions = false;
         var visited = new HashSet<Guid>();
         FlowStep? step = null;
         var actionIndex = 0;
@@ -775,8 +776,28 @@ internal sealed class MainWindow : Form
             while (CanContinue(active))
             {
                 var stage = run.Current;
+                var expectsOptions = stage.FullScript is null && stage.Branches.Any(rule => rule.Operator == RuleOperator.HasOption ||
+                    rule.Action is ReplyAction.SelectOption or ReplyAction.MenuItem or ReplyAction.QuickReply or ReplyAction.OpenFlow);
                 if (step is null)
                 {
+                    if (expectsOptions && !checkedForLateOptions && view is null && originalOptions.Count == 0 &&
+                        message.Id.Length > 0 && !message.Id.StartsWith("flow:", StringComparison.Ordinal))
+                    {
+                        var refreshed = await interactions.WaitForMessageOptionsAsync(message, active.Token,
+                            () => IsCurrent() && !active.PauseRequested);
+                        if (!CanContinue(active)) return;
+                        checkedForLateOptions = true;
+                        diagnostics.Record("automatico.opcoes.releitura", new { run = active.Token, stage = stage.Id,
+                            target = diagnostics.Reference(message.Id), refreshed.State, view = diagnostics.View(refreshed.Interaction) });
+                        if (refreshed.State is not ("interaction-none" or "interaction-no-options") && !Accept(refreshed, reading: true)) return;
+                        if (refreshed.Interaction is { Options.Count: > 0 } current)
+                        {
+                            if (current.Kind == "message") originalOptions = current.Options;
+                            else view = current;
+                            options = current.Options;
+                            message = message with { Options = current.Options };
+                        }
+                    }
                     var readsScriptContext = stage.FullScript is not null || stage.PreScript.Length > 0 ||
                         stage.Branches.Any(rule => rule.Action == ReplyAction.Script);
                     var readMenu = originalOptions.Any(option => option.Kind == "menu") && (readsScriptContext ||
@@ -816,6 +837,8 @@ internal sealed class MainWindow : Form
                         next = step.Next.Id, step.ConsumesInput, commands = step.Commands.Select(AutomationDiagnostics.Command).ToArray() });
                     if (step.ConsumesInput && message.Id.Length > 0) active.Handled.Add(message.Id);
                     if (!CanContinue(active)) return;
+                    if (step.Branch is null && expectsOptions && message.Id.Length > 0 && active.CapturedUnmatchedOptions.Add(stage.Id))
+                        _ = CaptureDiagnosticsAsync(active, "options-no-match");
                 }
                 for (; actionIndex < step.Commands.Count;)
                 {
@@ -836,7 +859,7 @@ internal sealed class MainWindow : Form
                 }
                 var advance = run.Advance(step);
                 if (!run.IsComplete) SetStatus(step.Branch is not { } picked
-                    ? $"“{stage.Name}” ficou aguardando. Nenhuma saída correspondeu."
+                    ? $"“{stage.Name}” ficou aguardando. {(expectsOptions && options.Count == 0 ? "Nenhuma opção foi identificada na mensagem." : "Nenhuma saída correspondeu.")}"
                     : $"“{RuleEditor.BranchLabel(picked)}” em {active.Title}. {(submitted ? "Confirmação de envio pendente. " : "")}Próximo bloco: {step.Next.Name}.");
                 if (!advance)
                 {
@@ -1084,6 +1107,7 @@ internal sealed class MainWindow : Form
         public string? MessageId { get; set; }
         public int FrameSequence { get; set; }
         public HashSet<string> Handled { get; } = new(StringComparer.Ordinal);
+        public HashSet<Guid> CapturedUnmatchedOptions { get; } = [];
         public Queue<(IncomingMessage Message, InteractiveView? View)> Inbox { get; } = new();
         public Func<Task>? Checkpoint { get; set; }
         public bool PauseRequested { get; set; }
