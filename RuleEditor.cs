@@ -322,7 +322,7 @@ internal sealed class RuleEditor : UserControl
         menu.Items.Add("Excluir fluxo", null, (_, _) => DeleteFlow());
         options.Click += (_, _) => menu.Show(options, 0, options.Height);
         options.Disposed += (_, _) => menu.Dispose();
-        return PickerRow(flowPicker, Row(ActionButton("+ Fluxo", CreateFlow), ActionButton("Salvar", () => SaveActive()),
+        return PickerRow(flowPicker, Row(ActionButton("+ Fluxo", CreateFlow), ActionButton("Salvar", () => SaveActive(confirm: true)),
             ActionButton("Testar", () => TestFlow(false)), ActionButton("Testar trecho…", () => TestFlow(true)), options));
     }
 
@@ -823,7 +823,7 @@ internal sealed class RuleEditor : UserControl
         return false;
     }
 
-    private bool SaveActive()
+    private bool SaveActive(bool confirm = false)
     {
         if (!ValidatePatterns()) return false;
         var entries = library.Flows.Select(item => item.Id == library.ActiveId ? item with { Flow = flow.Copy() } : item).ToList();
@@ -831,6 +831,8 @@ internal sealed class RuleEditor : UserControl
         dirty = false;
         RefreshFlows();
         note.Text = "Fluxo salvo.";
+        if (confirm)
+            MessageBox.Show(this, "Alterações salvas com sucesso.", "Fluxo salvo", MessageBoxButtons.OK, MessageBoxIcon.Information);
         return true;
     }
 
