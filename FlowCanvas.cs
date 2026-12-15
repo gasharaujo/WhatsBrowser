@@ -2,6 +2,8 @@ using System.Drawing.Drawing2D;
 
 namespace WhatsBrowser;
 
+internal sealed record CanvasViewport(float Zoom, float X, float Y);
+
 internal sealed class FlowCanvas : Control
 {
     public const int InputPort = -2;
@@ -40,6 +42,7 @@ internal sealed class FlowCanvas : Control
     public event Action? BackgroundClicked;
     public event Action? CopyRequested;
     public event Action? PasteRequested;
+    public event Action<CanvasViewport>? ViewportChanged;
 
     public FlowCanvas()
     {
@@ -176,9 +179,18 @@ internal sealed class FlowCanvas : Control
         Center(bounds);
     }
 
+    public bool RestoreViewport(CanvasViewport viewport)
+    {
+        if (!float.IsFinite(viewport.X) || !float.IsFinite(viewport.Y) || viewport.Zoom is not (>= MinZoom and <= MaxZoom)) return false;
+        resizeFit = false;
+        zoom = viewport.Zoom;
+        offset = new PointF(viewport.X, viewport.Y);
+        Invalidate();
+        return true;
+    }
+
     public void CenterOn(FlowStage stage)
     {
-        if (zoom < .55f) zoom = .78f;
         var bounds = BoundsOf(stage);
         bounds.Height = Math.Min(160, bounds.Height);
         Center(bounds);
@@ -188,8 +200,11 @@ internal sealed class FlowCanvas : Control
     {
         offset = new PointF((Width - bounds.Width * zoom) / 2 - bounds.X * zoom,
             (Height - bounds.Height * zoom) / 2 - bounds.Y * zoom);
+        NotifyViewport();
         Invalidate();
     }
+
+    private void NotifyViewport() => ViewportChanged?.Invoke(new CanvasViewport(zoom, offset.X, offset.Y));
 
     protected override void OnResize(EventArgs e)
     {
@@ -326,6 +341,7 @@ internal sealed class FlowCanvas : Control
     private static string ActionText(ReplyAction action) => action switch
     {
         ReplyAction.Text => "Enviar texto",
+        ReplyAction.Files => "Enviar arquivos",
         ReplyAction.None => "Não enviar",
         ReplyAction.Script => "JavaScript",
         _ => "Selecionar opção",
@@ -498,6 +514,7 @@ internal sealed class FlowCanvas : Control
         var moved = dragStage;
         var clickedBackground = panning && e.Button == MouseButtons.Left &&
             Math.Abs(e.X - mouseStart.X) <= 4 && Math.Abs(e.Y - mouseStart.Y) <= 4;
+        if (panning && !clickedBackground && originalOffset != offset) NotifyViewport();
         if (clickedBackground) offset = originalOffset;
         dragStage = null;
         panning = false;
@@ -523,9 +540,11 @@ internal sealed class FlowCanvas : Control
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
+        if (e.Delta == 0) return;
         var world = ToWorld(e.Location);
         zoom = Math.Clamp(zoom * (e.Delta > 0 ? 1.18f : 1 / 1.18f), MinZoom, MaxZoom);
         offset = new PointF(e.X - world.X * zoom, e.Y - world.Y * zoom);
+        NotifyViewport();
         Invalidate();
     }
 

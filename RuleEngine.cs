@@ -9,13 +9,15 @@ using Jint.Runtime;
 namespace WhatsBrowser;
 
 public enum RuleOperator { Contains, Equals, StartsWith, EndsWith, Any, Regex, HasOption }
-public enum ReplyAction { Text, QuickReply, MenuItem, OpenFlow, FlowButton, FlowField, None, Script, SelectOption }
+public enum ReplyAction { Text, QuickReply, MenuItem, OpenFlow, FlowButton, FlowField, None, Script, SelectOption, Files }
 public enum PortSide { Top, Bottom, Left, Right }
 
 public sealed record InteractiveOption(string Id, string Kind, string Label, string? Description = null,
     string? Field = null, string? FieldType = null, string? FieldValue = null);
+public sealed record FlowAttachment(Guid Id, string Name);
 public sealed record ReplyRule(string Name, RuleOperator Operator, string Match, string Reply, Guid? NextStageId = null,
-    ReplyAction Action = ReplyAction.Text, string Value = "", PortSide OutputSide = PortSide.Bottom);
+    ReplyAction Action = ReplyAction.Text, string Value = "", PortSide OutputSide = PortSide.Bottom,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<FlowAttachment>? Files = null);
 
 public sealed record FlowStage(Guid Id, string Name, int X, int Y, List<ReplyRule> Branches, bool ContinueWithSameInput = false,
     bool? WaitForInput = null, string PreScript = "", string? FullScript = null, Guid? FullScriptTarget = null,
@@ -28,7 +30,7 @@ public sealed record FlowOpening(bool Enabled, string Text, bool SendWithoutConf
 
 public sealed record ReplyFlow(int Version, Guid StartStageId, bool NormalizeInput, List<FlowStage> Stages,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] List<ReplyRule>? Rules = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FlowOpening? Opening = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FlowOpening? Opening = null, bool PauseAtEnd = true)
 {
     public static ReplyFlow Empty
     {
@@ -68,17 +70,22 @@ public sealed class FlowRun
     private static readonly JsonSerializerOptions ScriptJson = new(JsonSerializerDefaults.Web);
     private readonly ReplyFlow flow;
     private readonly Dictionary<Guid, FlowStage> stages;
+    private readonly Guid? endStageId;
     private JsonElement variables = JsonSerializer.SerializeToElement(new Dictionary<string, object>());
     public FlowStage Current { get; private set; }
-    public string? OpeningMessage => flow.Opening is { Enabled: true } opening ? opening.Text.Trim() : null;
-    public bool SendOpeningImmediately => flow.Opening is { Enabled: true, SendWithoutConfirmation: true };
+    public bool IsComplete { get; private set; }
+    public bool IsRangeTest => endStageId is not null;
+    public bool ReachedEndBlock => IsComplete && endStageId == Current.Id;
+    public string? OpeningMessage => endStageId is null && flow.Opening is { Enabled: true } opening ? opening.Text.Trim() : null;
+    public bool SendOpeningImmediately => endStageId is null && flow.Opening is { Enabled: true, SendWithoutConfirmation: true };
     public bool StartsImmediately => Current.WaitForInput == false;
 
-    public FlowRun(ReplyFlow flow)
+    public FlowRun(ReplyFlow flow, Guid? startStageId = null, Guid? endStageId = null)
     {
         this.flow = flow;
+        this.endStageId = endStageId;
         stages = flow.Stages.ToDictionary(stage => stage.Id);
-        Current = stages[flow.StartStageId];
+        Current = stages[startStageId ?? flow.StartStageId];
     }
 
     public FlowStep Evaluate(string message, IReadOnlyList<InteractiveOption>? options = null, List<ScriptLog>? trace = null)
@@ -112,6 +119,12 @@ public sealed class FlowRun
 
     internal bool Advance(FlowStep step)
     {
+        if (step.Branch is { } branch && (step.Stage.Id == endStageId ||
+            branch.NextStageId is null && (endStageId is not null || flow.PauseAtEnd)))
+        {
+            IsComplete = true;
+            return false;
+        }
         Current = step.Next;
         return step.Branch?.NextStageId is not null && (Current.WaitForInput == false ||
             Current.WaitForInput is null && step.Stage.ContinueWithSameInput &&
@@ -126,6 +139,7 @@ public sealed class FlowRun
 
     public IEnumerable<FlowStep> ProcessMessage(string message, IReadOnlyList<InteractiveOption>? options = null)
     {
+        if (IsComplete) yield break;
         var input = Normalize(message);
         var visited = new HashSet<Guid>();
         while (true)
@@ -264,6 +278,7 @@ public sealed class FlowRun
 
 public static class RuleEngine
 {
+    internal const int MaxAttachments = 100;
     public const int MaxStages = 1500;
     public const int MaxBranches = 6000;
     public const int MaxBranchesPerStage = 100;
@@ -348,8 +363,13 @@ public static class RuleEngine
         (rule.Operator == RuleOperator.Any ||
          (!string.IsNullOrWhiteSpace(rule.Match) && (rule.Operator != RuleOperator.Regex || IsRegexTemplate(rule.Match) || IsValidRegex(rule.Match))));
 
-    private static bool CanRunAction(ReplyRule rule) => rule.Action == ReplyAction.None || !string.IsNullOrWhiteSpace(rule.Reply) ||
-        (rule.Action == ReplyAction.Text && rule.NextStageId is not null);
+    private static bool CanRunAction(ReplyRule rule) => rule.Action switch
+    {
+        ReplyAction.None => true,
+        ReplyAction.Files => rule.Files is { Count: > 0 },
+        ReplyAction.Text => !string.IsNullOrWhiteSpace(rule.Reply) || rule.NextStageId is not null,
+        _ => !string.IsNullOrWhiteSpace(rule.Reply),
+    };
 
     private static bool HasControls(ReplyRule rule, IReadOnlyList<InteractiveOption> options) => rule.Action switch
     {
@@ -396,6 +416,8 @@ public static class RuleEngine
         ReplyAction.None => "Não enviar nada",
         ReplyAction.Script => "Executar JavaScript",
         ReplyAction.SelectOption => $"Selecionar opção · {rule.Reply}",
+        ReplyAction.Files => rule.Files is { Count: > 0 } files
+            ? $"Enviar {files.Count} arquivo(s) · {string.Join(", ", files.Select(file => file.Name))}" : "Nenhum arquivo selecionado",
         _ => rule.Reply,
     };
 
@@ -495,6 +517,10 @@ public static class FlowFormat
                 rule.Match.Length > RuleEngine.MaxMatch || rule.Reply.Length > RuleEngine.MaxReply || rule.Value.Length > RuleEngine.MaxReply ||
                 (rule.NextStageId is { } target && !ids.Contains(target)))
                 throw new InvalidDataException("O fluxo contém uma condição ou ligação inválida.");
+            if (rule.Files is { } files && (files.Count > RuleEngine.MaxAttachments ||
+                files.Any(file => file is null || file.Id == Guid.Empty || file.Name is not { Length: > 0 and <= 255 } ||
+                    file.Name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) || files.Select(file => file.Id).Distinct().Count() != files.Count))
+                throw new InvalidDataException("A lista de arquivos da saída é inválida.");
         }
         return flow with { Version = 3 };
     }

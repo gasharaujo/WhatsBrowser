@@ -392,10 +392,12 @@ internal sealed class WhatsAppInteractions(Func<object, Task<PageResult>> evalua
 
     private static InteractiveOption? FindField(InteractiveView view, (string Name, JsonElement Value) field)
     {
-        var options = view.Options.Where(option => option.Field is { } name && RuleEngine.SameLabel(name, field.Name));
+        var options = view.Options.Where(option => option.Field is { } name && RuleEngine.SameLabel(name, field.Name)).ToArray();
         var value = field.Value;
         if (value.ValueKind is not (JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False))
             return null;
+        if (value.ValueKind == JsonValueKind.Number && options.Length > 0 && options.All(option => option.FieldType == "radio"))
+            return value.TryGetInt32(out var index) && index >= 1 && index <= options.Length ? options[index - 1] : null;
         var text = value.ValueKind == JsonValueKind.String ? value.GetString()! : value.GetRawText();
         var matches = options.Where(option => option.FieldType switch
         {

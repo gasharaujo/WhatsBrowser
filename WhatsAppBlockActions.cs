@@ -6,7 +6,8 @@ namespace WhatsBrowser;
 internal sealed record BlockTestTarget(Guid Token, IncomingMessage Message, InteractiveView View, string Conversation);
 
 internal sealed class WhatsAppBlockActions(WhatsAppInteractions interactions,
-    Func<string, Guid, IncomingMessage, Func<bool>, Task<PageResult>> send, Func<PageResult, string> describe)
+    Func<string, Guid, IncomingMessage, Func<bool>, Task<PageResult>> send, Func<PageResult, string> describe,
+    Func<IReadOnlyList<FlowAttachment>, Guid, IncomingMessage, Func<bool>, Task<PageResult>>? sendFiles = null)
 {
     public Task<PageResult> CommandAsync(ScriptCommand command, InteractiveView? view, IncomingMessage message,
         Guid token, Func<bool> isCurrent) => command.Kind switch
@@ -47,6 +48,8 @@ internal sealed class WhatsAppBlockActions(WhatsAppInteractions interactions,
         Guid token, Func<bool> isCurrent) => branch.Action switch
     {
         ReplyAction.Text => send(branch.Reply.Trim(), token, message, isCurrent),
+        ReplyAction.Files => sendFiles is not null && branch.Files is { Count: > 0 } files ? sendFiles(files, token, message, isCurrent)
+            : Task.FromResult(new PageResult { State = "attachment-file-missing" }),
         ReplyAction.SelectOption => interactions.SelectAsync(view, message, token, branch.Reply.Trim(), isCurrent),
         _ => interactions.ExecuteAsync(branch, message, token, isCurrent, view),
     };
@@ -68,10 +71,10 @@ internal sealed class WhatsAppBlockActions(WhatsAppInteractions interactions,
         var lastStatus = "";
         var awaitingConfirmation = false;
 
-        async Task ApplyAsync(string label, bool isText, Func<Task<PageResult>> apply)
+        async Task ApplyAsync(string label, bool usesComposer, Func<Task<PageResult>> apply)
         {
             if (!isCurrent()) throw new InvalidOperationException("Execução interrompida.");
-            if (isText && view is { Kind: "menu" or "flow" })
+            if (usesComposer && view is { Kind: "menu" or "flow" })
             {
                 var closed = await interactions.DismissAsync(view, isCurrent);
                 if (closed.State != "interaction-complete") throw new InvalidOperationException(describe(closed));
@@ -96,8 +99,8 @@ internal sealed class WhatsAppBlockActions(WhatsAppInteractions interactions,
         }
         if (step.Branch is { } branch && NeedsWhatsApp(branch))
         {
-            var label = branch.Action == ReplyAction.Text ? "Enviar mensagem" : RuleEngine.OutputLabel(branch);
-            await ApplyAsync(label, branch.Action == ReplyAction.Text, () => BranchAsync(branch, view, target.Message, target.Token, isCurrent));
+            var label = branch.Action switch { ReplyAction.Text => "Enviar mensagem", ReplyAction.Files => "Enviar arquivos", _ => RuleEngine.OutputLabel(branch) };
+            await ApplyAsync(label, branch.Action is ReplyAction.Text or ReplyAction.Files, () => BranchAsync(branch, view, target.Message, target.Token, isCurrent));
         }
 
         if (applied == 0) return "O bloco terminou sem ações para aplicar no WhatsApp.";
@@ -106,7 +109,12 @@ internal sealed class WhatsAppBlockActions(WhatsAppInteractions interactions,
     }
 
     internal static bool NeedsWhatsApp(ReplyRule rule) =>
-        rule.Action is not (ReplyAction.None or ReplyAction.Script) && !string.IsNullOrWhiteSpace(rule.Reply);
+        rule.Action switch
+        {
+            ReplyAction.None or ReplyAction.Script => false,
+            ReplyAction.Files => rule.Files is { Count: > 0 },
+            _ => !string.IsNullOrWhiteSpace(rule.Reply),
+        };
 
     internal static bool Succeeded(PageResult result) =>
         result.State is "sent" or "submitted" or "interaction-ready" or "interaction-filled" or "interaction-complete" or "script-wait-complete";

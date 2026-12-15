@@ -29,7 +29,7 @@ internal sealed class ConversationPrint : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
         layout.Controls.Add(new Label
         {
-            Text = "Escolha a mensagem inicial. O app captura a conversa até a última mensagem carregada.",
+            Text = "Escolha a mensagem inicial. O app rola e captura a conversa até o fim.",
             ForeColor = Ui.Muted, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
         }, 0, 0);
         for (var index = 0; index < messages.Count; index++)

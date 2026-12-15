@@ -11,6 +11,15 @@
     } else if (location.origin !== whatsappOrigin) return { state: 'outside' };
     const stateSlot = Symbol.for('WhatsBrowser.bridge');
     const state = window[stateSlot] ??= {};
+    if (request.action === 'attachment-release') {
+        if (state.attachment?.token === request.token) {
+            state.attachment.captureCleanup?.();
+            delete state.attachment;
+        }
+        return { state: 'ready' };
+    }
+    const attachmentAction = request.action.startsWith('attachment-');
+    const attachmentJob = attachmentAction && state.attachment?.token === request.token ? state.attachment : null;
     const visible = (node) => node?.getClientRects().length > 0;
     const first = (root, selectors) => {
         for (const selector of selectors) {
@@ -36,8 +45,11 @@
     const formOverlay = isInteractionRead && (activeInteraction?.mode === 'flow' &&
         (visible(activeInteraction.root) || activeDialogs().some((root) => !activeInteraction.previousDialogs?.has(root))) ||
         flowDrawer || modalRoots().some((root) => root.matches(flowSurface) || root.querySelector(flowSurface)));
+    const menuOverlay = isInteractionRead && activeInteraction?.mode === 'menu' &&
+        (visible(activeInteraction.root) || modalRoots().some(root => !activeInteraction.previousDialogs?.has(root)));
+    const interactionOverlay = formOverlay || menuOverlay || Boolean(attachmentJob);
     const main = first(document, mainSelectors) ||
-        (formOverlay ? document.querySelector(mainSelectors.join(',')) : null);
+        (interactionOverlay ? document.querySelector(mainSelectors.join(',')) : null);
     const editable = '[contenteditable="true"]';
     const editor = first(main || document, [
         `footer ${editable}[data-tab="10"]`,
@@ -47,15 +59,15 @@
         `[data-testid="conversation-compose-box"] ${editable}`,
         `footer ${editable}`,
         ...(main ? [`${editable}[data-lexical-editor="true"][role="textbox"]`] : []),
-    ]) || (formOverlay ? main?.querySelector(`footer ${editable}, [data-testid="conversation-compose-box"] ${editable}`) : null);
+    ]) || (interactionOverlay ? main?.querySelector(`footer ${editable}, [data-testid="conversation-compose-box"] ${editable}`) : null);
     const panel = main || editor?.closest('main, [role="main"]') || editor?.closest('footer')?.parentElement;
     const standalonePreview = request.action === 'interaction-preview' && Boolean(formOverlay);
-    if ((!panel || !editor) && !standalonePreview && !inFlowFrame && !diagnosticProbe) return { state: 'no-chat' };
+    if ((!panel || !editor) && !standalonePreview && !inFlowFrame && !diagnosticProbe && !attachmentJob) return { state: 'no-chat' };
     const composer = editor?.closest('[data-testid="conversation-compose-box"]');
     const footer = editor?.closest('footer') || composer || panel;
-    const header = first(panel, ['header', '[data-testid="conversation-panel-header"]']) || (formOverlay ? panel?.querySelector('header') : null);
+    const header = first(panel, ['header', '[data-testid="conversation-panel-header"]']) || (interactionOverlay ? panel?.querySelector('header') : null);
     const titleNode = first(header, ['[data-testid="conversation-info-header-chat-title"]', 'span[title]', 'span[dir="auto"]']) ||
-        (formOverlay ? header?.querySelector('[data-testid="conversation-info-header-chat-title"], span[title], span[dir="auto"]') : null);
+        (interactionOverlay ? header?.querySelector('[data-testid="conversation-info-header-chat-title"], span[title], span[dir="auto"]') : null);
     const title = (titleNode?.getAttribute('title') || titleNode?.textContent || '').trim().slice(0, 120);
     const selectedChat = document.querySelector('#pane-side [aria-selected="true"], #pane-side [aria-current="true"]');
     const selectedKey = selectedChat?.getAttribute('data-id') || '';
@@ -70,6 +82,17 @@
     const excluded = `a[href], ${messageChrome}`;
     const labelOf = (node) => clean(node.innerText || node.getAttribute('aria-label') || node.getAttribute('title') || node.textContent).slice(0, 250);
     const enabled = (node) => visible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true';
+    function hitPoint(node) {
+        const bounds = node.getBoundingClientRect();
+        const left = Math.max(0, bounds.left), right = Math.min(innerWidth, bounds.right);
+        const top = Math.max(0, bounds.top), bottom = Math.min(innerHeight, bounds.bottom);
+        if (right <= left || bottom <= top) return null;
+        for (const dy of [.5, .25, .75, .1, .9]) for (const dx of [.5, .25, .75, .1, .9]) {
+            const x = left + (right - left) * dx, y = top + (bottom - top) * dy;
+            if (node.contains(document.elementFromPoint(x, y))) return { x, y };
+        }
+        return null;
+    }
     const controls = 'button, [role="button"], [role="option"], [role="radio"], [role="checkbox"], [role="menuitem"], [role="menuitemradio"]';
     const menuMarker = '[data-testid*="list-button" i], [data-testid*="list-cta" i], [data-testid*="list-msg-cta" i], ' +
         '[data-testid*="list-message-button" i], [data-testid*="list-msg-button" i], [data-testid*="list-message-cta" i], ' +
@@ -115,7 +138,7 @@
                 if (box.querySelector('#pane-side, footer [contenteditable="true"], [data-testid="conversation-compose-box-input"]')) break;
                 if (box.closest('[aria-hidden="true"]')) break;
                 const rect = box.getBoundingClientRect();
-                if (rect.width < 220 || rect.height < Math.min(340, innerHeight * .55) ||
+                if (rect.width < Math.min(220, innerWidth * .45) || rect.height < Math.min(340, innerHeight * .55) ||
                     rect.right < innerWidth - 72 || rect.top > Math.min(145, innerHeight * .2) ||
                     rect.bottom < innerHeight * .72) continue;
                 const toolbar = [...box.querySelectorAll(closeControl)].filter(node => {
@@ -553,7 +576,7 @@
         for (let box = root, depth = 0; box && box !== document.body && depth < 5; box = box.parentElement, depth++) {
             if (panel && box.contains(panel) || box.querySelector('#pane-side, footer [contenteditable="true"]')) break;
             const bounds = box.getBoundingClientRect();
-            if (bounds.width < 220 || bounds.height < 160) continue;
+            if (bounds.width < 120 || bounds.height < 98) continue;
             const candidates = new Set();
             for (const icon of box.querySelectorAll('svg')) {
                 if (icon.closest(menuRows)) continue;
@@ -845,6 +868,103 @@
         return null;
     }
 
+    if (attachmentAction) {
+        const attach = 'button, [role="button"], [role="menuitem"], [tabindex="0"], label';
+        const previewSelector = '[data-testid*="media-preview" i], [data-testid*="media-editor" i], ' +
+            '[data-testid*="document-preview" i], [data-testid*="attachment-preview" i], [data-testid*="media-compose" i]';
+        const names = (node) => [labelOf(node), node.getAttribute('title'), node.getAttribute('aria-label')].filter(Boolean);
+        const controlsBy = (root, caption, markers) => {
+            const nodes = new Set();
+            for (const element of root?.querySelectorAll(`${attach}, ${markers}`) ?? []) {
+                if (!element.matches(markers) && !names(element).some(label => caption.test(label))) continue;
+                const node = element.closest(attach);
+                if (node && root.contains(node) && enabled(node)) nodes.add(node);
+            }
+            return [...nodes].filter(node => ![...nodes].some(other => other !== node && node.contains(other) && other.matches('button, [role="button"]')));
+        };
+        const documents = () => controlsBy(document, /^(?:documentos?|documents?)$/i, '[data-testid="mi-attach-document"]');
+        const sendControls = () => controlsBy(document, /^(?:enviar|send)(?: mensagem| message)?$/i,
+            '[data-icon="send"], [data-icon="wds-ic-send"], [data-icon="wds-ic-send-filled"], [data-testid="media-send"], [data-testid="send"]');
+        const previews = () => [...document.querySelectorAll(previewSelector)].filter(visible);
+        const containsFiles = (scope, files) => {
+            const text = scope.textContent || '';
+            const titles = [...scope.querySelectorAll('[title]')].map(node => node.title);
+            return files.some(file => text.includes(file) || titles.includes(file));
+        };
+        if (request.action === 'attachment-start') {
+            if (state.watch?.token !== request.watch || !sameChat(state.watch) ||
+                request.id && !rows.some(row => row.id === request.id && row.incoming)) return { state: 'chat-changed' };
+            if (!nearEnd()) return { state: 'history' };
+            if (displayed() || editor.querySelector('img, [contenteditable="false"]')) return { state: 'draft' };
+            if (!Array.isArray(request.files) || !request.files.length || !request.files.every(file => typeof file === 'string' && file.length))
+                return { state: 'attachment-file-missing' };
+            const openers = controlsBy(footer, /^(?:anexar|attach|adicionar anexo|add attachment)$/i,
+                '[data-testid="clip"], [data-testid="attach-menu-plus"], [data-icon="clip"], [data-icon="plus-rounded"], [data-icon="wds-ic-plus-rounded"], [data-icon="wds-ic-attach"]');
+            if (openers.length !== 1) return { state: 'attachment-button-missing' };
+            state.attachment = { ...target, token: request.token, watch: request.watch, files: request.files,
+                originalFooter: footer, documents: new Set(documents()), previews: new Set(previews()), sends: new Set(sendControls()),
+                outgoing: new Set(rows.filter(row => !row.incoming).map(row => row.id)) };
+            openers[0].click();
+            return { state: 'attachment-menu' };
+        }
+
+        const job = attachmentJob;
+        if (!job || state.watch?.token !== job.watch ||
+            !(sameChat(job) || job.selectedChat && selectedChat === job.selectedChat && (!title || title === job.title)))
+            return { state: 'chat-changed' };
+        if (request.action === 'attachment-document' && !job.loading) {
+            const options = documents().filter(node => !job.documents.has(node));
+            const documentOption = options.length === 1 ? options[0] : null;
+            const point = documentOption ? hitPoint(documentOption) : null;
+            if (point) {
+                // Capture the input invoked by this specific document button before the browser opens its dialog.
+                const controller = new AbortController();
+                const options = { capture: true, signal: controller.signal };
+                job.captureCleanup = () => controller.abort();
+                documentOption.addEventListener('click', event => {
+                    if (!event.isTrusted || state.attachment !== job) return;
+                    document.addEventListener('click', fileEvent => {
+                        if (state.attachment !== job || !fileEvent.target.matches?.('input[type="file"]')) return;
+                        fileEvent.preventDefault();
+                        job.input = fileEvent.target;
+                        controller.abort();
+                    }, options);
+                }, { ...options, once: true });
+                setTimeout(job.captureCleanup, 1500);
+            }
+            return point ? { state: 'click-target', ...point } : { state: 'attachment-wait' };
+        }
+        if (request.action === 'attachment-load-check') {
+            if (!job.input) return { state: 'attachment-wait' };
+            job.loading = true;
+            return { state: 'attachment-loading', multiple: job.input.multiple };
+        }
+        if (!job.loading) return { state: 'attachment-could-not-load' };
+
+        const outgoing = rows.filter(row => !row.incoming && !job.outgoing.has(row.id));
+        if (job.files.every(file => outgoing.some(row => row.text.includes(file) || containsFiles(row.scope, [file]))))
+            return { state: 'sent' };
+        if (request.action === 'attachment-send' && !job.submit) {
+            const recentlyOpened = previews().filter(root => !job.previews.has(root));
+            const buttons = sendControls().filter(node => {
+                if (job.sends.has(node) || job.originalFooter?.contains(node)) return false;
+                for (let box = node.parentElement, depth = 0; box && box !== document.body && depth < 8; box = box.parentElement, depth++) {
+                    if (box.contains(job.originalFooter)) break;
+                    if (recentlyOpened.some(preview => box === preview || box.contains(preview)) || containsFiles(box, job.files)) return true;
+                }
+                return false;
+            });
+            const button = buttons.length === 1 ? buttons[0] : null;
+            const point = button ? hitPoint(button) : null;
+            if (!point) return { state: 'attachment-wait' };
+            job.submit = button;
+            return { state: 'click-target', ...point };
+        }
+        if (request.action === 'attachment-status' && job.submit)
+            return { state: visible(job.submit) || previews().some(root => !job.previews.has(root)) ? 'attachment-wait' : 'attachment-cleared' };
+        return { state: 'attachment-unconfirmed' };
+    }
+
     if (diagnosticProbe) {
         // Share only structural measurements and fixed labels. Chat text and arbitrary attributes stay in the page.
         const diagnosticLabels = /^(?:começar|iniciar|start|begin|ver opções|abrir menu|next|continue|continuar|avançar|enviar|send|concluir|submit|fechar|close)$/i;
@@ -941,7 +1061,7 @@
                 state.interaction.previousDialogs.delete(opened.root);
                 watch.flowScreen = null;
             } else if (watch.followEnd && latest)
-                watch.candidates.set(latest.id, { firstSeen: performance.now(), interactiveOnly: true });
+                watch.candidates.set(latest.id, { firstSeen: performance.now(), interactiveOnly: !request.includePlain });
         }
         if (key) Object.assign(watch, { key, anchor });
         return current();
@@ -1227,22 +1347,24 @@
             control.node.click();
             return { state: 'interaction-opening' };
         }
-        if (ui.mode === 'message') ui.previousDialogs = new Set(menuRoots());
-        ui.pending = { kind: control.kind, label: control.label, signature: view.interaction.signature,
-            confirmBefore: view.items.some((item) => item.kind === 'confirm'), choiceTarget: desired,
-            field: control.field, fieldValue: control.fieldValue,
-            outgoing: new Set(rows.filter((row) => !row.incoming).map((row) => row.id)) };
+        let pointer = null;
         if (request.pointerConfirmation && ui.mode === 'menu' && control.kind === 'confirm' &&
             control.node.ownerDocument === document) {
             if (ui.menuSelection && view.items.some(item => item.kind === 'option' &&
                 item.label !== ui.menuSelection && pickedState(item.node) === true))
                 return { state: 'interaction-menu-selection-changed' };
-            control.node.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            control.node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+            pointer = hitPoint(control.node);
             const rect = control.node.getBoundingClientRect();
-            const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
-            if (!control.node.contains(document.elementFromPoint(x, y))) return { state: 'interaction-menu-confirm-obscured' };
-            return { state: 'click-target', x, y };
+            const outside = rect.right <= 0 || rect.left >= innerWidth || rect.bottom <= 0 || rect.top >= innerHeight;
+            if (!pointer && !outside) return { state: 'interaction-menu-confirm-obscured' };
         }
+        if (ui.mode === 'message') ui.previousDialogs = new Set(menuRoots());
+        ui.pending = { kind: control.kind, label: control.label, signature: view.interaction.signature,
+            confirmBefore: view.items.some((item) => item.kind === 'confirm'), choiceTarget: desired,
+            field: control.field, fieldValue: control.fieldValue,
+            outgoing: new Set(rows.filter((row) => !row.incoming).map((row) => row.id)) };
+        if (pointer) return { state: 'click-target', ...pointer };
         control.node.click();
         return { state: 'interaction-dispatched' };
     }
@@ -1275,14 +1397,26 @@
             const maxY = Math.min(bottom, scrollRect ? scrollRect.top + scroller.clientTop + scroller.clientHeight : Infinity);
             return { x, y, width: maxX - x, height: maxY - y, viewWidth: window.innerWidth, viewHeight: window.innerHeight, scroll: scroller?.scrollTop ?? 0 };
         };
+        const captureFrame = (capture) => {
+            const frame = viewport(capture.scroller);
+            const scroller = capture.scroller;
+            const reverse = scroller && (frame.scroll < 0 || getComputedStyle(scroller).flexDirection === 'column-reverse');
+            const scrollEnd = !scroller || reverse ? 0 : Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+            const remaining = Math.max(0, scrollEnd - frame.scroll);
+            const atEnd = remaining <= 1;
+            const last = atEnd && ordered().findLast(row => (!scroller || scroller.contains(row.element)) &&
+                topOf(row) < frame.y + frame.height && bottomOf(row) > frame.y);
+            const end = last ? Math.min(bottomOf(last) - frame.y, frame.height) + frame.scroll :
+                frame.scroll + frame.height + remaining;
+            return { ...frame, start: capture.start, end, atEnd };
+        };
 
         if (request.action === 'print-start') {
             const firstRow = selection.ids.includes(request.firstId) ? find(request.firstId) : null;
-            const lastId = selection.ids.at(-1);
-            const lastRow = find(lastId);
-            if (!firstRow || !lastRow) return { state: 'print-range-changed' };
+            if (!firstRow) return { state: 'print-range-changed' };
+            const lastRow = ordered().at(-1);
             let scroller = null;
-            for (let node = firstRow.element.parentElement; node && node !== panel; node = node.parentElement) {
+            for (let node = firstRow.element.parentElement; node && panel.contains(node); node = node.parentElement) {
                 if (node.contains(lastRow.element) && /auto|scroll|overlay/.test(getComputedStyle(node).overflowY)) {
                     scroller = node;
                     if (node.scrollHeight - node.clientHeight > 2) break;
@@ -1291,10 +1425,8 @@
             const frame = viewport(scroller);
             if (frame.width <= 0 || frame.height <= 0) return { state: 'print-viewport' };
             const start = topOf(firstRow) - frame.y + frame.scroll;
-            const end = bottomOf(lastRow) - frame.y + frame.scroll;
-            if (end <= start) return { state: 'print-range-changed' };
-            selection.capture = { firstId: firstRow.id, lastId, scroller, originalScroll: frame.scroll, start, end };
-            return { state: 'ready', frame: { ...frame, start, end } };
+            selection.capture = { firstId: firstRow.id, scroller, originalScroll: frame.scroll, start };
+            return { state: 'ready', frame: captureFrame(selection.capture) };
         }
 
         const capture = selection.capture;
@@ -1312,13 +1444,11 @@
             return { state: 'ready' };
         }
         if (request.action === 'print-frame') {
-            const frame = viewport(capture.scroller);
+            const frame = captureFrame(capture);
             const referenceStart = find(capture.firstId);
-            const referenceEnd = find(capture.lastId);
-            if ((referenceStart && Math.abs(topOf(referenceStart) - frame.y + frame.scroll - capture.start) > 2) ||
-                (referenceEnd && Math.abs(bottomOf(referenceEnd) - frame.y + frame.scroll - capture.end) > 2))
+            if (referenceStart && Math.abs(topOf(referenceStart) - frame.y + frame.scroll - capture.start) > 2)
                 return { state: 'print-range-changed' };
-            return { state: 'ready', frame: { ...frame, start: capture.start, end: capture.end } };
+            return { state: 'ready', frame };
         }
         return { state: 'failed' };
     }
@@ -1390,12 +1520,10 @@
     if (!request.forceEnter) {
         const button = sendButton();
         if (button) {
-            const rect = button.getBoundingClientRect();
-            const x = rect.left + rect.width / 2;
-            const y = rect.top + rect.height / 2;
-            if (rect.width > 0 && rect.height > 0 && button.contains(document.elementFromPoint(x, y))) {
+            const pointer = hitPoint(button);
+            if (pointer) {
                 pending.dispatched = true;
-                return { state: 'click-target', x, y };
+                return { state: 'click-target', ...pointer };
             }
         }
     }

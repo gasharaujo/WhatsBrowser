@@ -356,7 +356,7 @@ internal sealed class WebBrowserPanel : UserControl
     {
         var index = tabs.TabPages.IndexOf(page);
         if (index < 0) return;
-        closedPages.Push((new TabState(page.FullTitle, page.Url), index));
+        closedPages.Push((new TabState(page.FullTitle, page.Url, page.Zoom), index));
         if (Active == page)
             tabs.SelectedIndex = index + 1 < tabs.TabPages.Count ? index + 1 : index - 1;
         if (chrome.Parent == page.Frame) AttachChrome();
@@ -463,8 +463,23 @@ internal sealed class WebBrowserPanel : UserControl
         if (page.IsDisposed || IsDisposed || Disposing) return null;
 
         var core = view.CoreWebView2;
+        view.ZoomFactor = page.Zoom;
+        void RememberZoom()
+        {
+            if (page.Navigating || page.IsDisposed || view.ZoomFactor == page.Zoom) return;
+            page.Zoom = view.ZoomFactor;
+            ScheduleSave();
+        }
+        view.ZoomFactorChanged += (_, _) => RememberZoom();
         view.KeyDown += (_, e) =>
         {
+            if (Active == page && e.Control && e.KeyCode is Keys.D0 or Keys.NumPad0)
+            {
+                e.Handled = e.SuppressKeyPress = true;
+                view.ZoomFactor = 1;
+                RememberZoom();
+                return;
+            }
             if (Active != page || Shortcut(e.KeyData) is not { } action) return;
             e.Handled = e.SuppressKeyPress = true;
             if (IsHandleCreated) BeginInvoke(action);
@@ -476,6 +491,7 @@ internal sealed class WebBrowserPanel : UserControl
         {
             if (TryWebAddress(e.Uri, out var url))
             {
+                page.Navigating = true;
                 SetPageAddress(page, url);
                 Report(page, "Carregando…");
             }
@@ -494,6 +510,8 @@ internal sealed class WebBrowserPanel : UserControl
         core.HistoryChanged += (_, _) => { if (Active == page) UpdateToolbar(); };
         core.NavigationCompleted += (_, e) =>
         {
+            if (view.ZoomFactor != page.Zoom) view.ZoomFactor = page.Zoom;
+            page.Navigating = false;
             if (e.IsSuccess && TryWebAddress(core.Source, out var url))
             {
                 SetPageAddress(page, url);
@@ -603,7 +621,7 @@ internal sealed class WebBrowserPanel : UserControl
     {
         saveTimer.Stop();
         if (!dirty) return;
-        var pages = tabs.TabPages.OfType<BrowserTab>().Select(tab => new TabState(tab.FullTitle, tab.Url)).ToList();
+        var pages = tabs.TabPages.OfType<BrowserTab>().Select(tab => new TabState(tab.FullTitle, tab.Url, tab.Zoom)).ToList();
         try
         {
             LocalJson.Write(statePath, new BrowserSession(pages, tabs.SelectedIndex, bookmarks.Snapshot, showBookmarks));
@@ -657,7 +675,7 @@ internal sealed class WebBrowserPanel : UserControl
 
     private static string PageTitle(string? title, string url) => string.IsNullOrWhiteSpace(title) ? new Uri(url).Host : title.Trim();
 
-    private sealed record TabState(string? Title, string? Url);
+    private sealed record TabState(string? Title, string? Url, double Zoom = 1);
     private sealed record BrowserSession(List<TabState> Tabs, int ActiveTab, List<BrowserBookmark> Favorites, bool ShowBookmarks = true);
 
     private sealed class BrowserTab : TabPage
@@ -666,6 +684,8 @@ internal sealed class WebBrowserPanel : UserControl
         internal string? Url;
         internal string? PendingUrl;
         internal string Status = "";
+        internal double Zoom;
+        internal bool Navigating;
         internal WebView2? View;
         internal Task<CoreWebView2?>? Initialization;
         internal readonly TableLayoutPanel Frame = PageFrame();
@@ -674,6 +694,7 @@ internal sealed class WebBrowserPanel : UserControl
         public BrowserTab(TabState? state)
         {
             BackColor = Color.White;
+            Zoom = state?.Zoom is >= .25 and <= 5 and var zoom ? zoom : 1;
             PendingUrl = Url = state?.Url;
             SetTitle(Url is { } url ? PageTitle(state?.Title, url) : "Nova aba");
             Surface.Controls.Add(new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = Ui.Muted,

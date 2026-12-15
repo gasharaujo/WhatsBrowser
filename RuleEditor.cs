@@ -26,9 +26,10 @@ internal static class Ui
 internal sealed class RuleEditor : UserControl
 {
     internal static readonly string[] OperatorNames = ["Contém", "É igual a", "Começa com", "Termina com", "Qualquer mensagem", "Regex", "Opção disponível"];
-    private static readonly ReplyAction[] Actions = [ReplyAction.Text, ReplyAction.SelectOption, ReplyAction.None];
-    private static readonly string[] ActionNames = ["Enviar texto", "Selecionar opção", "Não enviar"];
+    private static readonly ReplyAction[] Actions = [ReplyAction.Text, ReplyAction.SelectOption, ReplyAction.Files, ReplyAction.None];
+    private static readonly string[] ActionNames = ["Enviar texto", "Selecionar opção", "Enviar arquivos", "Não enviar"];
     private readonly string directory;
+    private readonly FlowAttachmentStore? attachments;
     private readonly ReplyFlow? scratchContext;
     private readonly ComboBox flowPicker = Picker("Fluxo selecionado");
     private readonly ComboBox stagePicker = Picker("Entrada selecionada");
@@ -57,6 +58,10 @@ internal sealed class RuleEditor : UserControl
         Dock = DockStyle.Fill, MaxLength = RuleEngine.MaxReply, Multiline = true,
         ScrollBars = ScrollBars.Vertical, AcceptsReturn = true, AccessibleName = "Resposta do caminho",
     };
+    private readonly Button chooseFiles = Ui.Button("Selecionar arquivos…");
+    private readonly Button clearFiles = Ui.Button("Limpar");
+    private readonly Label fileNames = new() { Dock = DockStyle.Fill, AutoEllipsis = true, ForeColor = Ui.Muted, TextAlign = ContentAlignment.MiddleLeft };
+    private Control filesPanel = null!;
     private readonly Label note = new() { Dock = DockStyle.Fill, ForeColor = Ui.Muted, AutoEllipsis = true };
     private readonly Button newTarget = Ui.Button("+ Bloco");
     private readonly Button deleteBranch = Ui.Button("Excluir saída");
@@ -68,22 +73,29 @@ internal sealed class RuleEditor : UserControl
     private int branchIndex = -1;
     private bool updating;
     private bool dirty;
+    private readonly Dictionary<Guid, CanvasViewport> viewports = [];
+    private readonly System.Windows.Forms.Timer? viewportTimer;
+    private bool viewportDirty;
+    private bool hasSavedLibrary;
+    private string ViewportPath => Path.Combine(directory, "canvas-view.json");
 
     public event EventHandler? Changed;
     public event EventHandler? CanvasExpandedChanged;
+    public event Action<ReplyFlow, Guid, Guid>? LiveTestRequested;
     public bool CanvasExpanded { get; private set; }
     public Guid SelectedStageId => selected;
     public ReplyFlow Snapshot => flow.Copy();
     private FlowStage Active => flow.Stages.First(stage => stage.Id == selected);
     internal FlowStage BlockSnapshot => Active with { Branches = [..Active.Branches] };
 
-    public RuleEditor(string directory) : this(directory, null, null) { }
+    public RuleEditor(string directory) : this(directory, null, null, new FlowAttachmentStore(directory)) { }
 
-    internal RuleEditor(ReplyFlow context, FlowStage? draft) : this("", context, draft) { }
+    internal RuleEditor(ReplyFlow context, FlowStage? draft, FlowAttachmentStore? attachments = null) : this("", context, draft, attachments) { }
 
-    private RuleEditor(string directory, ReplyFlow? context, FlowStage? draft)
+    private RuleEditor(string directory, ReplyFlow? context, FlowStage? draft, FlowAttachmentStore? attachments)
     {
         this.directory = directory;
+        this.attachments = attachments;
         scratchContext = context;
         Dock = DockStyle.Fill;
         BackColor = Color.White;
@@ -117,6 +129,24 @@ internal sealed class RuleEditor : UserControl
         {
             try { library = FlowLibrary.Load(directory); }
             catch (Exception ex) { loadError = $"Falha ao ler os fluxos. {ex.Message}"; }
+            hasSavedLibrary = File.Exists(Path.Combine(directory, "fluxos.json"));
+            try
+            {
+                if (File.Exists(ViewportPath) && LocalJson.Read<Dictionary<Guid, CanvasViewport>>(ViewportPath, 1) is { } saved)
+                    foreach (var (id, viewport) in saved)
+                        if (viewport is not null && (id == Guid.Empty || library.Flows.Any(item => item.Id == id))) viewports[id] = viewport;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
+            viewportTimer = new System.Windows.Forms.Timer { Interval = 350 };
+            viewportTimer.Tick += (_, _) => SaveViewport();
+            canvas.ViewportChanged += viewport =>
+            {
+                viewports[library.ActiveId] = viewport;
+                if (!hasSavedLibrary) viewports[Guid.Empty] = viewport;
+                viewportDirty = true;
+                viewportTimer.Stop();
+                viewportTimer.Start();
+            };
             OpenActive();
         }
         else LoadScratch(draft ?? new FlowStage(Guid.NewGuid(), "Bloco de simulação", 70, 75, [], WaitForInput: true));
@@ -134,6 +164,8 @@ internal sealed class RuleEditor : UserControl
         match.TextChanged += (_, _) => UpdateBranch();
         reply.TextChanged += (_, _) => UpdateBranch();
         fieldValue.TextChanged += (_, _) => UpdateBranch();
+        chooseFiles.Click += (_, _) => ChooseFiles();
+        clearFiles.Click += (_, _) => SetFiles(null);
         name.TextChanged += (_, _) =>
         {
             if (updating) return;
@@ -278,11 +310,20 @@ internal sealed class RuleEditor : UserControl
         menu.Items.Add("Renomear fluxo", null, (_, _) => RenameFlow());
         menu.Items.Add("Importar JSON", null, (_, _) => Import());
         menu.Items.Add("Exportar JSON", null, (_, _) => Export());
+        var pause = new ToolStripMenuItem("Pausar automático ao finalizar");
+        pause.Click += (_, _) =>
+        {
+            flow = flow with { PauseAtEnd = !flow.PauseAtEnd };
+            RefreshStagePickers();
+            MarkDirty();
+        };
+        menu.Items.Add(pause);
+        menu.Opening += (_, _) => pause.Checked = flow.PauseAtEnd;
         menu.Items.Add("Excluir fluxo", null, (_, _) => DeleteFlow());
         options.Click += (_, _) => menu.Show(options, 0, options.Height);
         options.Disposed += (_, _) => menu.Dispose();
         return PickerRow(flowPicker, Row(ActionButton("+ Fluxo", CreateFlow), ActionButton("Salvar", () => SaveActive()),
-            ActionButton("Testar", TestFlow), options));
+            ActionButton("Testar", () => TestFlow(false)), ActionButton("Testar trecho…", () => TestFlow(true)), options));
     }
 
     private void EditOpeningMessage()
@@ -407,8 +448,18 @@ internal sealed class RuleEditor : UserControl
         RowField(4, "Condição", match);
         RowField(5, "Ação", action);
         fields.Controls.Add(replyLabel, 0, 6);
-        fields.Controls.Add(reply, 1, 6);
-        fields.SetColumnSpan(reply, 2);
+        var response = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        var fileRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
+        fileRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        fileRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var fileActions = Row(chooseFiles, clearFiles);
+        fileRow.Controls.Add(fileNames, 0, 0);
+        fileRow.Controls.Add(fileActions, 1, 0);
+        filesPanel = fileRow;
+        response.Controls.Add(reply);
+        response.Controls.Add(filesPanel);
+        fields.Controls.Add(response, 1, 6);
+        fields.SetColumnSpan(response, 2);
         fields.Controls.Add(valueLabel, 0, 7);
         fields.Controls.Add(fieldValue, 1, 7);
         fields.SetColumnSpan(fieldValue, 2);
@@ -423,7 +474,7 @@ internal sealed class RuleEditor : UserControl
         stagePicker.Items.AddRange(flow.Stages.Cast<object>().ToArray());
         stagePicker.SelectedItem = Active;
         nextPicker.Items.Clear();
-        nextPicker.Items.Add(new Target(null, "Finalizar e voltar ao início"));
+        nextPicker.Items.Add(new Target(null, flow.PauseAtEnd ? "Finalizar e pausar" : "Finalizar e voltar ao início"));
         foreach (var stage in flow.Stages.Concat(scratchContext?.Stages ?? []))
             nextPicker.Items.Add(new Target(stage.Id, stage.Name));
         var target = Active.FullScript is not null ? Active.FullScriptTarget : branch?.NextStageId;
@@ -541,7 +592,7 @@ internal sealed class RuleEditor : UserControl
         var old = Active.Branches[branchIndex];
         var selectedAction = action.SelectedIndex < Actions.Length ? Actions[action.SelectedIndex] : old.Action;
         var item = new ReplyRule(branchName.Text, operation, match.Text, reply.Text, (nextPicker.SelectedItem as Target)?.Id,
-            selectedAction, fieldValue.Text, old.OutputSide);
+            selectedAction, fieldValue.Text, old.OutputSide, old.Files);
         Active.Branches[branchIndex] = item;
         branchPicker.Items[branchIndex] = BranchLabel(item);
         UpdateRuleFields(item);
@@ -561,12 +612,19 @@ internal sealed class RuleEditor : UserControl
             _ => "Texto procurado",
         };
         reply.Enabled = rule is not null && rule.Action != ReplyAction.None;
-        reply.Visible = replyLabel.Visible = Active.FullScript is null && rule?.Action is not (null or ReplyAction.None);
+        filesPanel.Visible = Active.FullScript is null && rule?.Action == ReplyAction.Files;
+        chooseFiles.Enabled = attachments is not null;
+        clearFiles.Enabled = rule?.Files is { Count: > 0 };
+        fileNames.Text = rule?.Files is { Count: > 0 } files ? $"{files.Count} · {string.Join(", ", files.Select(file => file.Name))}" : "Nenhum arquivo selecionado";
+        fileNames.AccessibleDescription = fileNames.Text;
+        reply.Visible = Active.FullScript is null && rule?.Action is not (null or ReplyAction.None or ReplyAction.Files);
+        replyLabel.Visible = Active.FullScript is null && rule?.Action is not (null or ReplyAction.None);
         replyLabel.Text = rule?.Action switch
         {
             null or ReplyAction.Text => "Resposta",
             ReplyAction.Script => "JavaScript",
             ReplyAction.SelectOption => "Opção",
+            ReplyAction.Files => "Arquivos",
             _ => "Rótulo",
         };
         reply.PlaceholderText = rule?.Action switch
@@ -582,6 +640,29 @@ internal sealed class RuleEditor : UserControl
         valueLabel.Text = rule?.Action == ReplyAction.MenuItem ? "Abre menu" : "Valor";
         fieldValue.PlaceholderText = rule?.Action == ReplyAction.MenuItem ? "Rótulo exato do botão que abre o menu (opcional)" : "Valor que será preenchido";
         fieldValue.AccessibleName = rule?.Action == ReplyAction.MenuItem ? "Rótulo do botão que abre o menu" : "Valor do campo do formulário";
+    }
+
+    private void ChooseFiles()
+    {
+        if (attachments is null || branchIndex < 0) return;
+        using var picker = new OpenFileDialog { Title = "Selecionar arquivos da saída", Multiselect = true, CheckFileExists = true,
+            Filter = "Todos os arquivos (*.*)|*.*" };
+        if (picker.ShowDialog(this) != DialogResult.OK) return;
+        try { SetFiles(attachments.Remember(picker.FileNames)); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            note.Text = $"Não foi possível configurar os arquivos. {ex.Message}";
+        }
+    }
+
+    private void SetFiles(IReadOnlyList<FlowAttachment>? files)
+    {
+        if (branchIndex < 0 || Active.Branches[branchIndex].Action != ReplyAction.Files) return;
+        var branch = Active.Branches[branchIndex] with { Files = files };
+        Active.Branches[branchIndex] = branch;
+        UpdateRuleFields(branch);
+        MarkDirty();
+        Present();
     }
 
     private void AddBranch()
@@ -690,8 +771,34 @@ internal sealed class RuleEditor : UserControl
         dirty = false;
         RefreshFlows();
         SelectStage(flow.StartStageId);
-        canvas.Fit();
+        var viewport = viewports.GetValueOrDefault(library.ActiveId) ?? (!hasSavedLibrary ? viewports.GetValueOrDefault(Guid.Empty) : null);
+        if (viewport is null || !canvas.RestoreViewport(viewport)) canvas.Fit();
+        else viewports[library.ActiveId] = viewport;
         note.Text = "";
+    }
+
+    private void SaveViewport()
+    {
+        viewportTimer?.Stop();
+        if (!viewportDirty) return;
+        try
+        {
+            var activeIds = library.Flows.Select(item => item.Id).ToHashSet();
+            LocalJson.Write(ViewportPath, viewports.Where(item => activeIds.Contains(item.Key) || item.Key == Guid.Empty)
+                .ToDictionary(item => item.Key, item => item.Value));
+            viewportDirty = false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && viewportTimer is not null && !IsDisposed)
+        {
+            SaveViewport();
+            viewportTimer.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     private bool Commit(FlowLibrary next)
@@ -699,7 +806,9 @@ internal sealed class RuleEditor : UserControl
         try
         {
             next.Save(directory);
+            if (!hasSavedLibrary && viewports.ContainsKey(next.ActiveId)) viewportDirty = true;
             library = next;
+            hasSavedLibrary = true;
             return true;
         }
         catch (Exception ex) { note.Text = $"Falha ao salvar. {ex.Message}"; return false; }
@@ -821,11 +930,13 @@ internal sealed class RuleEditor : UserControl
         catch (Exception ex) { note.Text = $"Falha ao exportar. {ex.Message}"; }
     }
 
-    private void TestFlow()
+    private void TestFlow(bool interval)
     {
         if (!ValidatePatterns()) return;
-        using var test = new FlowTester(Snapshot);
-        test.ShowDialog(this);
+        var snapshot = Snapshot;
+        using var test = new FlowTester(snapshot, interval ? selected : null, LiveTestRequested is not null);
+        if (test.ShowDialog(this) == DialogResult.Retry && test.Interval is { } range)
+            LiveTestRequested?.Invoke(snapshot, range.Start, range.End);
     }
 
     private sealed record Target(Guid? Id, string Name)

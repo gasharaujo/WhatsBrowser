@@ -8,7 +8,8 @@ internal sealed class BlockSimulationDialog : Form
     internal BlockSimulationDialog(ReplyFlow flow, Guid selected, IncomingMessage? message, FlowStage? draft = null,
         string? notice = null, Func<Task<(IncomingMessage? Message, string? Notice)>>? refresh = null, SimulationDraftStore? draftStore = null,
         Func<Func<bool>, Task<BlockTestTarget>>? captureLive = null,
-        Func<BlockTestTarget, FlowStep, Func<bool>, Action<string>, Task<string>>? applyLive = null)
+        Func<BlockTestTarget, FlowStep, Func<bool>, Action<string>, Task<string>>? applyLive = null,
+        FlowAttachmentStore? attachments = null)
     {
         Text = "Simular bloco";
         StartPosition = FormStartPosition.CenterParent;
@@ -17,7 +18,7 @@ internal sealed class BlockSimulationDialog : Form
         Font = new Font("Segoe UI", 10);
         BackColor = Color.White;
 
-        blockEditor = new RuleEditor(flow, draft);
+        blockEditor = new RuleEditor(flow, draft, attachments);
         var blocks = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Bloco do fluxo para carregar como rascunho" };
         blocks.Items.AddRange(flow.Stages.Cast<object>().ToArray());
         blocks.SelectedItem = flow.Stages.FirstOrDefault(stage => stage.Id == selected) ?? flow.Stages[0];

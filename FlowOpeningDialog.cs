@@ -57,13 +57,14 @@ internal static class FlowOpeningDialog
 
     public sealed record Activation(bool SendOpening, bool IncludeLatest);
 
-    public static Activation? Confirm(IWin32Window owner, string chatTitle, string? message)
+    public static Activation? Confirm(IWin32Window owner, string chatTitle, string? message, string? interval = null)
     {
-        using var dialog = CreateWindow("Ativar fluxo");
+        using var dialog = CreateWindow(interval is null ? "Ativar fluxo" : "Executar trecho no WhatsApp");
         var description = new Label
         {
             Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, ForeColor = Ui.Ink,
-            Text = message is null ? $"Executar o fluxo para novas mensagens em {chatTitle}?"
+            Text = interval is not null ? $"Executar {interval} em {chatTitle}? As ações do trecho serão aplicadas à conversa."
+                : message is null ? $"Executar o fluxo para novas mensagens em {chatTitle}?"
                 : $"Ativar o fluxo em {chatTitle}. Você pode começar enviando a mensagem abaixo.",
         };
         var preview = new TextBox
@@ -71,11 +72,12 @@ internal static class FlowOpeningDialog
             Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
             Text = message ?? "", AccessibleName = "Prévia da mensagem inicial",
         };
-        var includeLatest = new CheckBox { Text = "Processar também a última mensagem interativa recebida", Dock = DockStyle.Fill };
+        var includeLatest = new CheckBox { Text = interval is null ? "Processar também a última mensagem interativa recebida"
+            : "Processar também a última mensagem recebida", Dock = DockStyle.Fill };
         var footer = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false };
         var send = Ui.Button("Enviar e ativar", primary: true);
         send.DialogResult = DialogResult.Yes;
-        var activate = Ui.Button(message is null ? "Ativar" : "Só ativar", primary: message is null);
+        var activate = Ui.Button(interval is not null ? "Executar trecho" : message is null ? "Ativar" : "Só ativar", primary: message is null);
         activate.DialogResult = DialogResult.No;
         var cancel = Ui.Button("Cancelar");
         cancel.DialogResult = DialogResult.Cancel;

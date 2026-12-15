@@ -83,7 +83,7 @@ internal sealed class FlowScriptDialog : Form
             ("""send("Olá!")""", "Envia o texto na conversa aberta da execução."),
             ("menu(2) · munu(2)", "Seleciona a segunda resposta rápida ou opção da lista. A numeração começa em 1. Se a lista pedir confirmação, o app aciona o envio."),
             ("flow()", "Aciona Avançar ou Continuar com os valores atuais. Na tela de confirmação, aciona Enviar."),
-            ("""flow({Nome: "Ana", "Tipo de veículo": "Novo"})""", "Preenche pelos nomes em fields e avança. Para um campo de rádio, use o rótulo visível da opção, como Novo."),
+            ("""flow({Nome: "Ana", "Tipo de veículo": 2})""", "Preenche pelos nomes em fields e avança. Em rádio, use o índice a partir de 1 ou o rótulo entre aspas, como \"Novo\"."),
             ("""flow("Ana", "Novo")""", "Preenche na ordem em que os campos aparecem e avança. Os campos após a última resposta mantêm o valor atual."),
             ("sleep(0.5)", "Espera meio segundo antes da próxima ação. O tempo é informado em segundos e aceita frações."),
             ("""setvar("pedido", {cliente: {nome: "Ana"}})""", "Salva uma variável da execução. Use {{pedido[cliente][nome]}} em textos, condições e seleção de opção."),

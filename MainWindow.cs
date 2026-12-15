@@ -25,6 +25,8 @@ internal sealed class MainWindow : Form
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 700 };
     private readonly System.Windows.Forms.Timer diagnosticTimer = new() { Interval = 5000 };
     private readonly string dataDir;
+    private double whatsAppZoom = 1;
+    private string WhatsAppZoomPath => Path.Combine(dataDir, "whatsapp-zoom.json");
     private readonly AutomationDiagnostics diagnostics;
     private Task diagnosticCapture = Task.CompletedTask;
     private DiagnosticsDialog? diagnosticsDialog;
@@ -32,6 +34,7 @@ internal sealed class MainWindow : Form
     private readonly QuickReplyPanel quickReplies;
     private readonly InteractionsPanel interactionsPanel = new();
     private readonly WhatsAppSender sender;
+    private readonly FlowAttachmentStore attachments;
     private readonly WhatsAppInteractions interactions;
     private readonly WhatsAppBlockActions blockActions;
     private readonly string script;
@@ -61,12 +64,14 @@ internal sealed class MainWindow : Form
         Size = new Size(1440, 900);
         AutoScaleMode = AutoScaleMode.Dpi;
         editor = new RuleEditor(dataDir);
+        attachments = new FlowAttachmentStore(dataDir);
         simulationDrafts = new SimulationDraftStore(dataDir);
         quickReplies = new QuickReplyPanel(dataDir);
         sender = new WhatsAppSender(CallAsync, DispatchInputAsync);
         interactions = new WhatsAppInteractions(CallAsync, EscapeMenuAsync, flowFrames, DispatchInputAsync, diagnostics);
         blockActions = new WhatsAppBlockActions(interactions,
-            (reply, token, message, isCurrent) => SendScopedAsync(reply, token, message, isCurrent), DescribeResult);
+            (reply, token, message, isCurrent) => SendScopedAsync(reply, token, message, isCurrent), DescribeResult, SendFilesAsync);
+        editor.LiveTestRequested += async (flow, start, end) => await StartAutomaticAsync(flow, start, end);
         quickReplies.SendRequested += SendQuickReplyAsync;
         interactionsPanel.ReadRequested += ReadInteractionsAsync;
         interactionsPanel.SimulateRequested += SimulateBlockAsync;
@@ -263,6 +268,28 @@ internal sealed class MainWindow : Form
             if (closing) return;
 
             var core = web.CoreWebView2;
+            try
+            {
+                if (File.Exists(WhatsAppZoomPath) && LocalJson.Read<double>(WhatsAppZoomPath, 1) is >= .25 and <= 5 and var saved)
+                    whatsAppZoom = saved;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
+            web.ZoomFactor = whatsAppZoom;
+            void RememberZoom()
+            {
+                if (!ready || closing || web.ZoomFactor == whatsAppZoom) return;
+                whatsAppZoom = web.ZoomFactor;
+                try { LocalJson.Write(WhatsAppZoomPath, whatsAppZoom); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { diagnostics.Error("web.zoom", ex); }
+            }
+            web.ZoomFactorChanged += (_, _) => RememberZoom();
+            web.KeyDown += (_, e) =>
+            {
+                if (!e.Control || e.KeyCode is not (Keys.D0 or Keys.NumPad0)) return;
+                e.Handled = e.SuppressKeyPress = true;
+                web.ZoomFactor = 1;
+                RememberZoom();
+            };
             diagnostics.Record("web.runtime", new { version = environment.BrowserVersionString });
             flowFrames.Attach(core);
             core.Settings.AreHostObjectsAllowed = false;
@@ -283,6 +310,7 @@ internal sealed class MainWindow : Form
             core.NavigationCompleted += (_, e) =>
             {
                 ready = e.IsSuccess && IsWhatsApp(core.Source);
+                if (ready && web.ZoomFactor != whatsAppZoom) web.ZoomFactor = whatsAppZoom;
                 diagnostics.Record("web.navegacao", new { ready, status = e.WebErrorStatus.ToString() });
                 UpdateButtons();
                 SetStatus(ready
@@ -330,6 +358,21 @@ internal sealed class MainWindow : Form
         if (token is null && ActiveForm == this && !whatsAppHidden) web.Focus();
         var id = message?.Id;
         return sender.SendAsync(reply, token, id is "" or "preview" || id?.StartsWith("flow:", StringComparison.Ordinal) == true ? null : id, isCurrent);
+    }
+
+    private async Task<PageResult> SendFilesAsync(IReadOnlyList<FlowAttachment> files, Guid token, IncomingMessage message, Func<bool> isCurrent)
+    {
+        string[]? paths;
+        try { paths = attachments.Resolve(files); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            diagnostics.Error("anexos.abrir", ex);
+            return new PageResult { State = "attachment-file-missing" };
+        }
+        if (paths is not { Length: > 0 }) return new PageResult { State = "attachment-file-missing" };
+        if (!isCurrent() || web.CoreWebView2 is not { } core) return new PageResult { State = "canceled" };
+        var id = message.Id is "" or "preview" || message.Id.StartsWith("flow:", StringComparison.Ordinal) ? null : message.Id;
+        return await new WhatsAppFileSender(core, CallAsync, DispatchInputAsync).SendAsync(paths, token, id, isCurrent);
     }
 
     private async Task EscapeMenuAsync()
@@ -381,7 +424,7 @@ internal sealed class MainWindow : Form
                 blockActions.ExecuteTestAsync(target, step, () => isCurrent() && !closing && ready, status);
 
             using var simulator = new BlockSimulationDialog(editor.Snapshot, editor.SelectedStageId, preview.Latest, simulationDrafts.Current,
-                PreviewNotice(preview), RefreshPreviewAsync, simulationDrafts, PrepareLiveAsync, ApplyLiveAsync);
+                PreviewNotice(preview), RefreshPreviewAsync, simulationDrafts, PrepareLiveAsync, ApplyLiveAsync, attachments);
             var closed = new TaskCompletionSource();
             simulator.FormClosed += (_, _) => closed.TrySetResult();
             simulator.Show(this);
@@ -486,13 +529,17 @@ internal sealed class MainWindow : Form
         finally { End(); }
     }
 
-    private async Task StartAutomaticAsync()
+    private async Task StartAutomaticAsync(ReplyFlow? testFlow = null, Guid? start = null, Guid? end = null)
     {
-        if (!Begin()) return;
+        if (!Begin())
+        {
+            if (testFlow is not null) SetStatus(ready ? "Aguarde a ação atual para testar o trecho." : "Abra o WhatsApp e escolha uma conversa para testar o trecho.");
+            return;
+        }
         MatchSession? starting = null;
         try
         {
-            var run = CreateRun(allowOpening: true);
+            var run = CreateRun(allowOpening: true, testFlow, start, end);
             if (run is null) return;
             var token = Guid.NewGuid();
             diagnostics.Record("automatico.iniciando", new { run = token, stage = run.Current.Id, opening = run.OpeningMessage is not null, run.StartsImmediately });
@@ -500,15 +547,17 @@ internal sealed class MainWindow : Form
             if (!CanUse(chat)) return;
             var title = string.IsNullOrWhiteSpace(chat.Title) ? "esta conversa" : $"“{chat.Title}”";
             var opening = run.OpeningMessage;
+            var interval = end is { } last ? $"de “{run.Current.Name}” até “{testFlow!.Stages.First(stage => stage.Id == last).Name}”" : null;
             var decision = run.SendOpeningImmediately
                 ? new FlowOpeningDialog.Activation(true, false)
-                : FlowOpeningDialog.Confirm(this, title, opening);
+                : FlowOpeningDialog.Confirm(this, title, opening, interval);
             if (decision is null || !ready || closing) return;
 
+            if (session is not null) Stop("Iniciando o teste do trecho…", "range-test");
             pausedSession = null;
             var baseline = await CallAsync(new { action = "watch-start", token });
             if (!CanUse(baseline)) return;
-            var current = await CallAsync(new { action = "watch-arm", token, decision.IncludeLatest });
+            var current = await CallAsync(new { action = "watch-arm", token, decision.IncludeLatest, includePlain = end is not null });
             if (!CanUse(current)) return;
             var active = starting = new MatchSession(token, title, run) { Processing = true };
             session = active;
@@ -527,7 +576,7 @@ internal sealed class MainWindow : Form
                 }
                 openingStatus = sent.State == "sent" ? "Mensagem inicial enviada." : "Envio inicial acionado. Confirmação pendente.";
             }
-            var status = $"Automático ativo em {title}. Próxima entrada: {run.Current.Name}.";
+            var status = $"{(interval is null ? "Automático ativo" : "Teste do trecho ativo")} em {title}. Próxima entrada: {run.Current.Name}.";
             SetStatus(openingStatus is null ? status : $"{openingStatus} {status}");
             if (run.StartsImmediately && !decision.IncludeLatest)
                 active.Inbox.Enqueue((new IncomingMessage("", ""), null));
@@ -685,7 +734,7 @@ internal sealed class MainWindow : Form
             var status = $"Automático pausado. {DescribeResult(result)}";
             if (reading || result.Retry is not null || result.State is
                 "interaction-flow-opener-missing" or "interaction-option-missing" or "interaction-field-error" or
-                "interaction-choice-unconfirmed" or "interaction-next-missing" or "interaction-submit-missing")
+                "interaction-choice-unconfirmed" or "interaction-next-missing" or "interaction-submit-missing" or "attachment-file-missing")
                 Pause(active, status, result.State);
             else Stop(status, result.State, capture: true);
             return false;
@@ -779,14 +828,14 @@ internal sealed class MainWindow : Form
                 }
                 if (actionIndex == step.Commands.Count && step.Branch is { } branch && WhatsAppBlockActions.NeedsWhatsApp(branch))
                 {
-                    if (branch.Action == ReplyAction.Text && !await DismissContextAsync(beforeSendingText: true)) return;
+                    if (branch.Action is ReplyAction.Text or ReplyAction.Files && !await DismissContextAsync(beforeSendingText: true)) return;
                     if (!CanContinue(active)) return;
                     var branchView = branch.Action == ReplyAction.SelectOption ? view : null;
                     if (!await ApplyAsync(branch.Action.ToString(), () => blockActions.BranchAsync(branch, branchView, message, active.Token, IsCurrent))) return;
                     actionIndex++;
                 }
                 var advance = run.Advance(step);
-                SetStatus(step.Branch is not { } picked
+                if (!run.IsComplete) SetStatus(step.Branch is not { } picked
                     ? $"“{stage.Name}” ficou aguardando. Nenhuma saída correspondeu."
                     : $"“{RuleEditor.BranchLabel(picked)}” em {active.Title}. {(submitted ? "Confirmação de envio pendente. " : "")}Próximo bloco: {step.Next.Name}.");
                 if (!advance)
@@ -797,6 +846,12 @@ internal sealed class MainWindow : Form
                         {
                             active.Checkpoint = null;
                             active.MessageId = null;
+                            if (run.IsComplete)
+                            {
+                                var finished = run.ReachedEndBlock ? $"Teste concluído em “{stage.Name}”." : run.IsRangeTest
+                                    ? $"A rota terminou em “{stage.Name}” antes do bloco final do teste." : $"Fluxo finalizado em “{stage.Name}”.";
+                                Stop($"{finished} Automático pausado.{(submitted ? " Confirmação de envio pendente." : "")}", "flow-complete");
+                            }
                         }
                     }
                     active.Checkpoint = FinishAsync;
@@ -811,9 +866,9 @@ internal sealed class MainWindow : Form
         }
     }
 
-    private FlowRun? CreateRun(bool allowOpening = false)
+    private FlowRun? CreateRun(bool allowOpening = false, ReplyFlow? testFlow = null, Guid? start = null, Guid? end = null)
     {
-        var run = new FlowRun(editor.Snapshot);
+        var run = new FlowRun(testFlow ?? editor.Snapshot, start, end);
         if ((allowOpening && run.OpeningMessage is not null) || run.Current.FullScript is not null ||
             run.Current.PreScript.Length > 0 || run.Current.Branches.Any(RuleEngine.IsComplete)) return run;
         SetStatus("A entrada inicial precisa de uma saída com condição e resposta ou próxima entrada.");
@@ -971,6 +1026,13 @@ internal sealed class MainWindow : Form
 
     private static string Describe(string state) => state switch
     {
+        "attachment-file-missing" => "Um arquivo selecionado para a saída não foi encontrado. Confira os arquivos configurados neste computador.",
+        "attachment-button-missing" => "O botão Anexar não apareceu no campo da conversa.",
+        "attachment-document-missing" or "attachment-chooser-unavailable" => "O seletor de documentos do WhatsApp não ficou disponível.",
+        "attachment-multiple-unavailable" => "O seletor do WhatsApp aceitou apenas um arquivo para esta saída.",
+        "attachment-could-not-load" => "O WhatsApp não conseguiu carregar os arquivos selecionados.",
+        "attachment-preview-missing" => "A tela de prévia dos arquivos não apresentou um botão de envio identificado.",
+        "attachment-unconfirmed" => "O WhatsApp não confirmou o envio dos arquivos. Confira a conversa antes de tentar novamente.",
         "no-chat" => "Vincule a conta e abra uma conversa do WhatsApp Web.",
         "no-messages" => "Abra uma conversa com mensagens visíveis no WhatsApp Web.",
         "history" => "Vá ao fim da conversa para acompanhar as mensagens novas.",

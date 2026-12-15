@@ -32,6 +32,14 @@ Em **Fluxos → Mensagem inicial…**, configure o texto e clique em **Aplicar**
 
 Use **Pausar automático** para interromper a execução após a ação em curso. **Continuar de onde parou** retoma uma pausa recuperável na mesma conversa, com o bloco e as variáveis da execução. Para começar uma nova execução, use **Ativar automático**.
 
+Em **Opções do fluxo (⋯)**, **Pausar automático ao finalizar** vem ativado. Ao executar uma saída com destino **Finalizar e pausar**, o app termina a última ação e pausa o automático. Desmarque a opção se quiser voltar ao início e aguardar outra mensagem.
+
+### Enviar arquivos pelo fluxo
+
+Na saída de um bloco, escolha **Enviar arquivos** e clique em **Selecionar arquivos…**. Escolha um ou mais arquivos e salve o fluxo. Quando a condição corresponder, o app seleciona os arquivos no WhatsApp como documentos e confirma o envio na conversa aberta.
+
+Os arquivos continuam no local escolhido. O JSON do fluxo guarda apenas referências. Ao usar o fluxo em outro computador, selecione novamente os arquivos daquela saída.
+
 ### Diagnóstico
 
 Clique em **Diagnóstico** no cabeçalho para acompanhar os eventos recentes. O histórico local registra blocos, comandos, tentativas, resultados e o motivo da pausa. Em uma falha, o app também registra a estrutura dos controles visíveis no WhatsApp. Use **Capturar controles atuais** para registrar outra leitura, por exemplo, depois de abrir o formulário manualmente. Essa leitura não clica em nenhum controle.
@@ -40,15 +48,17 @@ Use **Salvar relatório…** para gerar o arquivo JSON que pode ser anexado no c
 
 ### Canvas de várias interações
 
-Cada bloco com regras aceita várias saídas. Use **↑** e **↓** para ordenar e definir qual condição tem prioridade. As ações disponíveis são **Enviar texto**, **Selecionar opção** e **Não enviar**. A seleção aceita o rótulo ou o número exibido na ordem do WhatsApp, começando em **1**.
+Cada bloco com regras aceita várias saídas. Use **↑** e **↓** para ordenar e definir qual condição tem prioridade. As ações disponíveis são **Enviar texto**, **Selecionar opção**, **Enviar arquivos** e **Não enviar**. A seleção aceita o rótulo ou o número exibido na ordem do WhatsApp, começando em **1**.
 
 Clique em um conector de saída e depois no bloco de destino para ligar os dois. Por padrão, o bloco recebe conexões pelo topo e envia pela parte inferior. Clique com o botão direito no conector para colocá-lo em qualquer face. Você também pode selecionar o **Destino** nas propriedades.
 
-**Esperar entrada** define se o bloco de destino aguarda uma nova mensagem ou a próxima tela de formulário. Desmarque a opção para usar a entrada atual ao chegar ao bloco. Se o bloco inicial estiver desmarcado, ele roda ao iniciar a automação. **Finalizar e voltar ao início** encerra o caminho atual.
+**Esperar entrada** define se o bloco de destino aguarda uma nova mensagem ou a próxima tela de formulário. Desmarque a opção para usar a entrada atual ao chegar ao bloco. Se o bloco inicial estiver desmarcado, ele roda ao iniciar a automação.
 
-Arraste os títulos para mover os blocos e segure **Shift** para encaixá-los na grade. **Alinhar blocos** organiza o canvas pelas conexões. Arraste o fundo para navegar ou clique nele para recolher as propriedades. Use a roda para alterar o zoom e **Enquadrar** para ver o conjunto. **Maximizar canvas** (⛶) ocupa a área do WhatsApp na janela. Clique no botão novamente para restaurar o painel. **Testar** aceita uma mensagem por linha e mostra as ações que seriam executadas.
+Arraste os títulos para mover os blocos e segure **Shift** para encaixá-los na grade. **Alinhar blocos** organiza o canvas pelas conexões. Arraste o fundo para navegar ou clique nele para recolher as propriedades. Use a roda para alterar o zoom e **Enquadrar** para ver o conjunto. O app lembra o zoom e a posição de cada canvas. **Maximizar canvas** (⛶) ocupa a área do WhatsApp na janela. Clique no botão novamente para restaurar o painel. **Testar** aceita uma mensagem por linha e mostra as ações que seriam executadas.
 
 Selecione um bloco no canvas e use **Ctrl+C** para copiar e **Ctrl+V** para colar. A cópia tem seu próprio identificador e conserva os destinos que existem no fluxo onde foi colada. Você também pode copiar e colar pelo menu **⋯** do canvas.
+
+Use **Testar trecho…** para escolher o primeiro e o último bloco, incluindo a execução do último. O teste segue as conexões e condições do fluxo. **Executar mensagens** simula as interações digitadas. **Executar no WhatsApp** aplica o trecho à conversa aberta após confirmação. A execução parcial começa no bloco selecionado e pula a mensagem inicial do fluxo.
 
 ### Scripts no canvas
 
@@ -65,6 +75,7 @@ O script recebe `Message` com o texto original, `options` com pares `[rótulo, d
 - Se uma ação falhar e puder ser retomada, a execução tenta mais uma vez após cinco segundos. Quando o envio já tiver sido acionado, o app mantém o estado da confirmação.
 - `flow({Nome: "Ana"})` preenche o campo e usa o botão de avanço ou envio quando ele pode ser identificado.
 - `flow("Ana", "resposta 2")` preenche os campos na ordem em que aparecem na tela atual. Aceita textos, números e valores booleanos. Campos após a última resposta mantêm seus valores.
+- Em campos de rádio, passe um número a partir de 1 ou o rótulo da opção entre aspas. `flow({"Tipo de atendimento": 2})` seleciona a segunda opção do campo. Na forma posicional, use, por exemplo, `flow("Ana", 2)` quando o rádio for o segundo campo.
 - `setvar("pedido", {cliente: {nome: "Ana"}})` disponibiliza `{{pedido[cliente][nome]}}` no texto, nas condições e na seleção de opção. As variáveis duram até o fim da execução.
 
 O JavaScript também pode usar `input` para ler o texto tratado. Ao retornar um texto com `return`, ele vira a entrada das condições no script pré-saída ou do próximo bloco que reutilizar a entrada.
@@ -125,7 +136,7 @@ O script recebe em `options` os itens da lista ou as respostas rápidas. `fields
 
 ### Print da conversa
 
-Abra a conversa e vá até o trecho desejado. Clique em **Print da conversa**, selecione a primeira mensagem e clique em **Capturar PNG**. A imagem captura os pixels do WhatsApp Web até a última mensagem carregada na lista, incluindo as mídias que estiverem renderizadas. Em trechos longos, o app rola a conversa durante a captura e restaura a posição inicial.
+Abra a conversa e vá até o trecho desejado. Clique em **Print da conversa**, selecione a primeira mensagem e clique em **Capturar PNG**. O app rola até o fim da conversa e reúne as capturas do WhatsApp Web, incluindo as mídias renderizadas durante a rolagem. Ao terminar, ele restaura a posição inicial.
 
 O perfil do WhatsApp Web, os fluxos e as respostas prontas ficam em `%LOCALAPPDATA%\WhatsBrowser`. O app usa o mesmo perfil a cada abertura. A biblioteca incorpora o fluxo salvo na versão anterior como **Fluxo principal**.
 

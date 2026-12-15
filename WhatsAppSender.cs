@@ -134,6 +134,7 @@ internal sealed class PageResult
     public bool Rebase { get; init; }
     public double? X { get; init; }
     public double? Y { get; init; }
+    public bool Multiple { get; init; }
     public IncomingMessage? Latest { get; init; }
     public List<IncomingMessage>? Fresh { get; init; }
     public List<PrintMessage>? Messages { get; init; }
